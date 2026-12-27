@@ -37,6 +37,11 @@ import {
   SIPOSE_SHEET_SCHEMAS,
   type SpreadsheetMetadata,
 } from '../lib/googleSheets';
+import {
+  hasDirectGasConfig,
+  isLikelyStaticHost,
+  setConfiguredGasUrl,
+} from '../lib/staticGasBackend';
 import type { AppSettings, ConnectedDatabase, UserPublic } from '../types/sipose';
 import { Modal } from './Modal';
 import { PageBanner } from './PageBanner';
@@ -113,7 +118,7 @@ function doGet(e) {
 
   var targetSheets = [
     'SETTING_APP', 'MASTER_USER', 'MASTER_RAPBS',
-    'USULAN_PROGRAM', 'PENGAJUAN', 'APPROVAL_LOG', 'USULAN_GURU'
+    'USULAN_PROGRAM', 'PENGAJUAN', 'PENGAJUAN_DOKUMEN', 'APPROVAL_LOG', 'USULAN_GURU'
   ];
   var data = {};
   targetSheets.forEach(function(name) {
@@ -361,6 +366,76 @@ function handleSyncEmailReplies_(payload) {
   });
 }
 
+function handleUploadFiles_(payload) {
+  var list = Array.isArray(payload.files) ? payload.files.slice(0, 5) : [];
+  if (list.length === 0) {
+    return jsonOut_({ success: true, files: [] });
+  }
+  var destFolder = null;
+  var destFolderId = extractDriveIdGas_(payload.folder_id || '');
+  if (destFolderId) {
+    try { destFolder = DriveApp.getFolderById(destFolderId); } catch (err) { destFolder = null; }
+  }
+  if (!destFolder) destFolder = DriveApp.getRootFolder();
+
+  var uploadedBy = String(payload.uploaded_by || 'Sistem').trim();
+  var nowStr = Utilities.formatDate(new Date(), 'Asia/Jakarta', 'dd/MM/yyyy HH:mm');
+  var results = [];
+
+  list.forEach(function(item) {
+    if (!item || !item.base64) return;
+    try {
+      var raw = String(item.base64);
+      var m = raw.match(/^data:([^;]+);base64,(.+)$/);
+      var mime = m ? m[1] : (item.mime_type || 'application/octet-stream');
+      var b64 = m ? m[2] : raw;
+      var bytes = Utilities.base64Decode(b64);
+      var fileName = String(item.name || 'lampiran').trim();
+      var blob = Utilities.newBlob(bytes, mime, fileName);
+      var created = destFolder.createFile(blob);
+      var docId = 'DOC-' + Utilities.getUuid().slice(0, 6).toUpperCase();
+      results.push({
+        dokumen_id: docId,
+        nama_file: fileName,
+        stored_name: 'drive:' + created.getId(),
+        mime_type: mime,
+        size_bytes: bytes.length,
+        uploaded_by: uploadedBy,
+        uploaded_at: nowStr
+      });
+    } catch (err) {
+      // skip invalid file entry
+    }
+  });
+
+  return jsonOut_({ success: true, files: results });
+}
+
+function handleDownloadFile_(payload) {
+  var fileId = extractDriveIdGas_(payload.file_id || '');
+  if (!fileId) {
+    return jsonOut_({ success: false, message: 'ID file Google Drive tidak valid.' });
+  }
+  try {
+    var file = DriveApp.getFileById(fileId);
+    var mime = file.getMimeType();
+    var blob;
+    if (mime === MimeType.GOOGLE_DOCS || mime === MimeType.GOOGLE_SHEETS || mime === MimeType.GOOGLE_SLIDES) {
+      blob = file.getAs(MimeType.PDF);
+    } else {
+      blob = file.getBlob();
+    }
+    return jsonOut_({
+      success: true,
+      name: file.getName(),
+      mime_type: blob.getContentType(),
+      base64: Utilities.base64Encode(blob.getBytes())
+    });
+  } catch (err) {
+    return jsonOut_({ success: false, message: 'Gagal membaca file Drive: ' + err.message });
+  }
+}
+
 function doPost(e) {
   var body = {};
   try {
@@ -373,6 +448,12 @@ function doPost(e) {
     return jsonOut_({ success: false, message: 'Unauthorized GAS secret.' });
   }
 
+  if (body.action === 'upload_files') {
+    return handleUploadFiles_(body.payload || {});
+  }
+  if (body.action === 'download_file') {
+    return handleDownloadFile_(body.payload || {});
+  }
   if (body.action === 'send_yayasan_email') {
     return handleSendYayasanEmail_(body.payload || {});
   }
@@ -576,6 +657,12 @@ export function PengaturanView({
           },
         }
       );
+      if (
+        (isLikelyStaticHost() || hasDirectGasConfig()) &&
+        res.data.gas_webapp_url !== undefined
+      ) {
+        setConfiguredGasUrl(res.data.gas_webapp_url || '');
+      }
       onNotify('success', res.message);
       await onRefresh();
       if (googleToken && res.data.spreadsheet_id) {
@@ -592,16 +679,27 @@ export function PengaturanView({
     e.preventDefault();
     setSavingSettings(true);
     try {
+      const cleanedGasUrl =
+        isLikelyStaticHost() || hasDirectGasConfig()
+          ? setConfiguredGasUrl(gasWebappUrl)
+          : gasWebappUrl.trim();
+      setGasWebappUrl(cleanedGasUrl);
       const res = await apiRequest<{ success: boolean; message: string; data: AppSettings }>(
         '/api/settings',
         {
           method: 'PUT',
           token,
           body: {
-            gas_webapp_url: gasWebappUrl,
+            gas_webapp_url: cleanedGasUrl,
           },
         }
       );
+      if (
+        (isLikelyStaticHost() || hasDirectGasConfig()) &&
+        res.data.gas_webapp_url !== undefined
+      ) {
+        setConfiguredGasUrl(res.data.gas_webapp_url || '');
+      }
       onNotify('success', res.message || 'Konfigurasi URL GAS berhasil diperbarui.');
       await onRefresh();
     } catch (err) {
@@ -1064,10 +1162,10 @@ export function PengaturanView({
                 <strong>Mengapa disarankan untuk banyak user (Waka, TU, Kepsek, Yayasan)?</strong>
               </div>
               <p>
-                Jika hanya mengandalkan tombol <em>Sign in with Google</em>, akun Google pribadi user non-admin tidak memiliki izin ke file Admin. Dengan memasang URL Web App GAS milik Admin di bawah ini (dan menambahkannya ke panel <strong>Secrets</strong> sebagai <span className="font-mono font-semibold">SIPOSE_GAS_URL</span> agar bertahan saat server restart), semua user cukup login memakai username SIPOSE biasa dan perubahan langsung tersinkron ke satu <span className="font-mono">DatabaseSipose</span> yang sama.
+                Jika hanya mengandalkan tombol <em>Sign in with Google</em>, akun Google pribadi user non-admin tidak memiliki izin ke file Admin. Dengan memasang URL Web App GAS milik Admin di bawah ini (dan menambahkannya ke Environment Variables Netlify sebagai <span className="font-mono font-semibold">VITE_SIPOSE_GAS_URL</span> agar otomatis aktif untuk semua pengguna tanpa input manual), semua user cukup login memakai username SIPOSE biasa dan perubahan langsung tersinkron ke satu <span className="font-mono">DatabaseSipose</span> yang sama.
               </p>
               <p className="pt-1 text-indigo-900">
-                <strong>Baru — Email Yayasan 2-Arah &amp; Salinan Drive:</strong> Script GAS kini mendukung pengiriman email otomatis saat TU menaikkan pengajuan ke Yayasan (beserta salinan berkas lampiran Google Drive) serta penarikan manual balasan email dari Gmail menggunakan akun Google pemilik script GAS. Setelah menempelkan kode terbaru, klik <strong>Deploy &rarr; Manage deployments &rarr; New version</strong> dan setujui izin Gmail/Drive.
+                <strong>Baru — Mode 100% Netlify + Upload/Download Drive &amp; Email Yayasan 2-Arah:</strong> Script GAS kini mendukung unggah/unduh lampiran langsung ke Google Drive (<span className="font-mono">PENGAJUAN_DOKUMEN</span>), pengiriman email otomatis saat TU menaikkan pengajuan ke Yayasan (beserta salinan file Drive), serta penarikan manual balasan email dari Gmail pemilik script GAS. Setelah menempelkan kode terbaru, klik <strong>Deploy &rarr; Manage deployments &rarr; New version</strong> dan setujui izin Gmail/Drive.
               </p>
             </div>
 

@@ -1,3 +1,10 @@
+import {
+  downloadFileViaGas,
+  hasDirectGasConfig,
+  isLikelyStaticHost,
+  staticGasApiRequest,
+} from './staticGasBackend';
+
 const BULAN_SHORT_ID = [
   'Jan',
   'Feb',
@@ -175,6 +182,10 @@ export async function apiRequest<T>(
     body?: unknown;
   } = {}
 ): Promise<T> {
+  if (hasDirectGasConfig() || isLikelyStaticHost()) {
+    return staticGasApiRequest<T>(url, options);
+  }
+
   const headers: Record<string, string> = {};
   if (options.token) {
     headers['Authorization'] = `Bearer ${options.token}`;
@@ -189,7 +200,14 @@ export async function apiRequest<T>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
-  const data = await res.json().catch(() => ({ success: false, message: 'Respons server tidak valid.' }));
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    return staticGasApiRequest<T>(url, options);
+  }
+
+  const data = await res
+    .json()
+    .catch(() => ({ success: false, message: 'Respons server tidak valid.' }));
   if (!res.ok) {
     throw new Error(data.message || `Permintaan gagal (${res.status})`);
   }
@@ -201,6 +219,11 @@ export async function downloadProtectedFile(
   originalName: string,
   token: string
 ): Promise<void> {
+  if (storedName.startsWith('drive:') || hasDirectGasConfig() || isLikelyStaticHost()) {
+    await downloadFileViaGas(storedName, originalName);
+    return;
+  }
+
   const res = await fetch(`/api/files/${encodeURIComponent(storedName)}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
