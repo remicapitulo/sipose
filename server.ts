@@ -235,9 +235,10 @@ function createInitialDb(): SiposeDatabase {
       nama_sekolah: 'SMPIT PONDOK DUTA',
       nama_yayasan: 'Yayasan Perguruan Islam Pondok Duta',
       tahun_ajaran: '2026/2027',
-      spreadsheet_id: '1vxSU9QHdlQVuEFVV0q9LwqXyq-YSVmu8Dr44Qyr-csQ',
+      spreadsheet_id: '1JI0NjVKcQzwlr5JDUgjGiQFz_3C-fTKJCFZqPhXFVY8',
       drive_root_folder_id: '',
-      gas_webapp_url: '',
+      gas_webapp_url:
+        'https://script.google.com/macros/s/AKfycbwu0Oe1RQRvQe2-ITZvLTGtv4Y8Evq738JWmV1faG-pkuUntUqfBcgPqOO6hrtBdaiI/exec',
       last_sheets_sync: '',
       email_yayasan_default: '',
       email_yayasan_cc: '',
@@ -249,9 +250,10 @@ function createInitialDb(): SiposeDatabase {
         db_id: 'DB-UTAMA',
         nama_sistem: 'DatabaseSipose (Utama)',
         peran: 'UTAMA',
-        spreadsheet_id: '1vxSU9QHdlQVuEFVV0q9LwqXyq-YSVmu8Dr44Qyr-csQ',
+        spreadsheet_id: '1JI0NjVKcQzwlr5JDUgjGiQFz_3C-fTKJCFZqPhXFVY8',
         nama_sheet: 'PENGAJUAN',
-        gas_webapp_url: '',
+        gas_webapp_url:
+          'https://script.google.com/macros/s/AKfycbwu0Oe1RQRvQe2-ITZvLTGtv4Y8Evq738JWmV1faG-pkuUntUqfBcgPqOO6hrtBdaiI/exec',
         aktif: true,
         last_sync: '',
         total_rows: 0,
@@ -299,7 +301,7 @@ function loadDb(): SiposeDatabase {
   const raw = fs.readFileSync(DB_PATH, 'utf8');
   const parsed = JSON.parse(raw) as SiposeDatabase;
   if (!parsed.settings.spreadsheet_id) {
-    parsed.settings.spreadsheet_id = '1vxSU9QHdlQVuEFVV0q9LwqXyq-YSVmu8Dr44Qyr-csQ';
+    parsed.settings.spreadsheet_id = '1JI0NjVKcQzwlr5JDUgjGiQFz_3C-fTKJCFZqPhXFVY8';
   }
   if (parsed.settings.drive_root_folder_id === undefined) {
     parsed.settings.drive_root_folder_id = '';

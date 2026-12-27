@@ -20,9 +20,13 @@ import type {
 const GAS_URL_STORAGE_KEY = 'sipose_gas_url';
 const DB_CACHE_STORAGE_KEY = 'sipose_static_db_v1';
 const SESSION_STORAGE_KEY = 'sipose_static_session_v1';
-const DEFAULT_SPREADSHEET_ID = '1vxSU9QHdlQVuEFVV0q9LwqXyq-YSVmu8Dr44Qyr-csQ';
+const DEFAULT_SPREADSHEET_ID = '1JI0NjVKcQzwlr5JDUgjGiQFz_3C-fTKJCFZqPhXFVY8';
 const DEFAULT_GAS_WEBAPP_URL =
-  'https://script.google.com/macros/s/AKfycbya9TTbGVK35Qold91BCr9Xuem_eWr5Wf6O-CbyuePB9CyR7rIbq-slNnfHUAOPyGXt5w/exec';
+  'https://script.google.com/macros/s/AKfycbwu0Oe1RQRvQe2-ITZvLTGtv4Y8Evq738JWmV1faG-pkuUntUqfBcgPqOO6hrtBdaiI/exec';
+const RETIRED_SPREADSHEET_IDS = new Set(['1vxSU9QHdlQVuEFVV0q9LwqXyq-YSVmu8Dr44Qyr-csQ']);
+const RETIRED_GAS_URLS = new Set([
+  'https://script.google.com/macros/s/AKfycbya9TTbGVK35Qold91BCr9Xuem_eWr5Wf6O-CbyuePB9CyR7rIbq-slNnfHUAOPyGXt5w/exec',
+]);
 
 interface UserRecord extends UserPublic {
   password_hash: string;
@@ -87,7 +91,12 @@ export function validateGasWebAppUrl(rawUrl: string): string {
 export function getConfiguredGasUrl(): string {
   try {
     const stored = localStorage.getItem(GAS_URL_STORAGE_KEY)?.trim() || '';
-    if (stored) return validateGasWebAppUrl(stored);
+    if (stored && !RETIRED_GAS_URLS.has(stored)) {
+      return validateGasWebAppUrl(stored);
+    }
+    if (stored && RETIRED_GAS_URLS.has(stored)) {
+      localStorage.removeItem(GAS_URL_STORAGE_KEY);
+    }
   } catch {
     // ignore storage/validation errors
   }
@@ -319,16 +328,39 @@ function loadDb(): StaticDatabase {
       const parsed = JSON.parse(raw) as Partial<StaticDatabase>;
       const base = createEmptyDb();
       const configuredGas = getConfiguredGasUrl();
+      const cachedSsId = String(parsed.settings?.spreadsheet_id || '').trim();
+      const nextSsId =
+        !cachedSsId || RETIRED_SPREADSHEET_IDS.has(cachedSsId)
+          ? DEFAULT_SPREADSHEET_ID
+          : cachedSsId;
+      const rawCachedGas = String(parsed.settings?.gas_webapp_url || '').trim();
+      const nextGasUrl =
+        configuredGas || (rawCachedGas && !RETIRED_GAS_URLS.has(rawCachedGas) ? rawCachedGas : DEFAULT_GAS_WEBAPP_URL);
       return {
         ...base,
         ...parsed,
         settings: {
           ...base.settings,
           ...(parsed.settings || {}),
-          gas_webapp_url: configuredGas || parsed.settings?.gas_webapp_url || '',
+          spreadsheet_id: nextSsId,
+          gas_webapp_url: nextGasUrl,
         },
         connected_databases: Array.isArray(parsed.connected_databases)
-          ? parsed.connected_databases
+          ? parsed.connected_databases.map((d) =>
+              d.db_id === 'DB-UTAMA'
+                ? {
+                    ...d,
+                    spreadsheet_id:
+                      !d.spreadsheet_id || RETIRED_SPREADSHEET_IDS.has(d.spreadsheet_id)
+                        ? DEFAULT_SPREADSHEET_ID
+                        : d.spreadsheet_id,
+                    gas_webapp_url:
+                      !d.gas_webapp_url || RETIRED_GAS_URLS.has(d.gas_webapp_url)
+                        ? nextGasUrl
+                        : d.gas_webapp_url,
+                  }
+                : d
+            )
           : base.connected_databases,
         external_referrals: Array.isArray(parsed.external_referrals)
           ? parsed.external_referrals
@@ -875,7 +907,9 @@ function applyImportedSheets(db: StaticDatabase, body: Record<string, unknown>):
       if (key === 'NAMA_SEKOLAH') db.settings.nama_sekolah = val;
       if (key === 'NAMA_YAYASAN') db.settings.nama_yayasan = val;
       if (key === 'TAHUN_AJARAN_AKTIF') db.settings.tahun_ajaran = val;
-      if (key === 'SPREADSHEET_ID') db.settings.spreadsheet_id = val;
+      if (key === 'SPREADSHEET_ID') {
+        db.settings.spreadsheet_id = RETIRED_SPREADSHEET_IDS.has(val) ? DEFAULT_SPREADSHEET_ID : val;
+      }
       if (key === 'ID_FOLDER_ROOT_DRIVE') db.settings.drive_root_folder_id = val;
       if (key === 'EMAIL_YAYASAN_DEFAULT') db.settings.email_yayasan_default = val;
       if (key === 'EMAIL_YAYASAN_CC') db.settings.email_yayasan_cc = val;
