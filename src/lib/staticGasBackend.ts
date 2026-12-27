@@ -21,6 +21,8 @@ const GAS_URL_STORAGE_KEY = 'sipose_gas_url';
 const DB_CACHE_STORAGE_KEY = 'sipose_static_db_v1';
 const SESSION_STORAGE_KEY = 'sipose_static_session_v1';
 const DEFAULT_SPREADSHEET_ID = '1vxSU9QHdlQVuEFVV0q9LwqXyq-YSVmu8Dr44Qyr-csQ';
+const DEFAULT_GAS_WEBAPP_URL =
+  'https://script.google.com/macros/s/AKfycbya9TTbGVK35Qold91BCr9Xuem_eWr5Wf6O-CbyuePB9CyR7rIbq-slNnfHUAOPyGXt5w/exec';
 
 interface UserRecord extends UserPublic {
   password_hash: string;
@@ -94,10 +96,10 @@ export function getConfiguredGasUrl(): string {
     try {
       return validateGasWebAppUrl(envUrl);
     } catch {
-      return '';
+      return DEFAULT_GAS_WEBAPP_URL;
     }
   }
-  return '';
+  return DEFAULT_GAS_WEBAPP_URL;
 }
 
 export function setConfiguredGasUrl(rawUrl: string): string {
