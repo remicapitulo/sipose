@@ -177,48 +177,44 @@ function handleSendYayasanEmail_(p) {
   var copiedFiles = [];
   var failedDriveFiles = [];
 
-  // 1) Resolve optional target folder for Drive copies
-  var destFolder = null;
-  var destFolderId = extractDriveIdGas_(p.drive_folder_id || '');
-  if (destFolderId) {
-    try { destFolder = DriveApp.getFolderById(destFolderId); } catch (err) { destFolder = null; }
-  }
+  var attachedFileNames = [];
+  var seenDriveIds = {};
 
-  // 2) Copy Google Drive files and attach the REAL copied file blob (not just link)
-  var driveLinks = Array.isArray(p.drive_links) ? p.drive_links : [];
-  var tsLabel = Utilities.formatDate(new Date(), 'Asia/Jakarta', 'yyyyMMdd-HHmm');
-  driveLinks.forEach(function(item) {
-    var fileId = extractDriveIdGas_((item && (item.file_id || item.url)) || '');
-    if (!fileId) return;
+  function pushDriveFileAsAttachment_(fileId, fallbackName) {
+    if (!fileId || seenDriveIds[fileId]) return;
+    seenDriveIds[fileId] = true;
     try {
       var orig = DriveApp.getFileById(fileId);
-      var origName = orig.getName();
-      var copyName = '[SIPOSE ' + String(p.nomor_pengajuan || tsLabel).replace(/[\\/\\\\:]/g, '-') + '] ' + origName;
-      var targetFolder = destFolder;
-      if (!targetFolder) {
-        var parents = orig.getParents();
-        targetFolder = parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
-      }
-      var copied = orig.makeCopy(copyName, targetFolder);
-      var mime = copied.getMimeType();
+      var origName = String(fallbackName || orig.getName() || 'lampiran').trim();
+      var mime = orig.getMimeType();
       var blob;
       if (mime === MimeType.GOOGLE_DOCS || mime === MimeType.GOOGLE_SHEETS || mime === MimeType.GOOGLE_SLIDES) {
-        blob = copied.getAs(MimeType.PDF);
-        blob.setName(copyName.replace(/\\.(pdf)$/i, '') + '.pdf');
+        blob = orig.getAs(MimeType.PDF);
+        origName = origName.replace(/\\.pdf$/i, '') + '.pdf';
+        blob.setName(origName);
       } else {
-        blob = copied.getBlob();
+        blob = orig.getBlob();
         blob.setName(origName);
       }
       attachments.push(blob);
-      copiedFiles.push({
-        original_name: origName,
-        copy_name: copied.getName(),
-        copy_file_id: copied.getId(),
-        copy_url: copied.getUrl()
-      });
+      attachedFileNames.push(origName);
     } catch (err) {
-      failedDriveFiles.push((item && (item.label || item.url)) || fileId);
+      failedDriveFiles.push(fallbackName || fileId);
     }
+  }
+
+  // 1) Attach all proposal Drive files stored on the pengajuan directly as REAL file attachments (no Drive link, no copy required)
+  var attachDriveFiles = Array.isArray(p.attachment_drive_files) ? p.attachment_drive_files : [];
+  attachDriveFiles.forEach(function(item) {
+    var fileId = extractDriveIdGas_((item && item.file_id) || '');
+    pushDriveFileAsAttachment_(fileId, item && item.name);
+  });
+
+  // 2) Also fetch any extra Drive links entered by TU and attach them as REAL file attachments
+  var driveLinks = Array.isArray(p.drive_links) ? p.drive_links : [];
+  driveLinks.forEach(function(item) {
+    var fileId = extractDriveIdGas_((item && (item.file_id || item.url)) || '');
+    pushDriveFileAsAttachment_(fileId, item && (item.label || item.name || item.url));
   });
 
   // 3) Attach uploaded local files (sent as base64 from SIPOSE)
@@ -227,19 +223,21 @@ function handleSendYayasanEmail_(p) {
     if (!lf || !lf.base64) return;
     try {
       var bytes = Utilities.base64Decode(lf.base64);
-      var blob = Utilities.newBlob(bytes, lf.mime_type || 'application/octet-stream', lf.name || 'lampiran');
+      var fname = String(lf.name || 'lampiran').trim();
+      var blob = Utilities.newBlob(bytes, lf.mime_type || 'application/octet-stream', fname);
       attachments.push(blob);
+      attachedFileNames.push(fname);
     } catch (err) {
       // skip invalid file
     }
   });
 
-  // 4) Build HTML & plain-text email body
-  var copiedRowsHtml = copiedFiles.length > 0
-    ? '<ul>' + copiedFiles.map(function(cf) {
-        return '<li><a href="' + escapeHtml_(cf.copy_url) + '">' + escapeHtml_(cf.copy_name) + '</a> (dilampirkan sebagai file salinan)</li>';
+  // 4) Build HTML & plain-text email body listing attached FILE names (no Drive links)
+  var attachedRowsHtml = attachedFileNames.length > 0
+    ? '<ul style="margin:6px 0;padding-left:18px;">' + attachedFileNames.map(function(name) {
+        return '<li>' + escapeHtml_(name) + '</li>';
       }).join('') + '</ul>'
-    : '<p style="color:#64748b;margin:4px 0;">Tidak ada lampiran Google Drive yang disalin.</p>';
+    : '<p style="color:#64748b;margin:4px 0;">Tidak ada berkas lampiran pada pengajuan ini.</p>';
 
   var notesHtml = [
     p.catatan_kurikulum ? '<p><strong>Catatan Kurikulum:</strong><br>' + escapeHtml_(p.catatan_kurikulum).replace(/\\n/g, '<br>') + '</p>' : '',
@@ -266,7 +264,7 @@ function handleSendYayasanEmail_(p) {
     '<tr><td style="padding:6px 8px;border-bottom:1px solid #e2e8f0;color:#475569;">Total Nominal</td><td style="padding:6px 8px;border-bottom:1px solid #e2e8f0;font-weight:bold;color:#0f766e;">' + formatRupiahGas_(p.nominal_pengajuan) + '</td></tr>' +
     '</table>' +
     notesHtml +
-    '<div style="margin-top:14px;"><strong>Salinan Lampiran Google Drive:</strong>' + copiedRowsHtml + '</div>' +
+    '<div style="margin-top:14px;"><strong>Lampiran Berkas (terlampir langsung sebagai file email):</strong>' + attachedRowsHtml + '</div>' +
     '<p style="margin-top:16px;font-size:12px;color:#475569;">Total berkas terlampir langsung pada email ini: <strong>' + attachments.length + ' berkas</strong>. Bapak/Ibu dapat membalas email ini atau langsung memproses persetujuan melalui aplikasi SIPOSE.</p>' +
     '</div></div>';
 
@@ -275,7 +273,7 @@ function handleSendYayasanEmail_(p) {
     'Unit: ' + (p.unit || '') + '\\n' +
     'Program: ' + (p.nama_program || '') + '\\n' +
     'Total: ' + formatRupiahGas_(p.nominal_pengajuan) + '\\n' +
-    'Lampiran terlampir: ' + attachments.length + ' file.';
+    'Lampiran terlampir: ' + (attachedFileNames.length > 0 ? attachedFileNames.join(', ') : '0 file') + '.';
 
   var mailOptions = {
     htmlBody: htmlBody,
@@ -326,37 +324,58 @@ function handleSyncEmailReplies_(payload) {
     checkedCount++;
     var known = {};
     (it.known_message_ids || []).forEach(function(id) { known[String(id)] = true; });
-    var thread = null;
+    var threadMap = {};
+    var threadsToScan = [];
+    var addThread = function(th) {
+      if (!th) return;
+      var tid = th.getId();
+      if (threadMap[tid]) return;
+      threadMap[tid] = true;
+      threadsToScan.push(th);
+    };
     if (it.thread_id) {
-      try { thread = GmailApp.getThreadById(String(it.thread_id)); } catch (e) { thread = null; }
+      try { addThread(GmailApp.getThreadById(String(it.thread_id))); } catch (e) {}
     }
-    if (!thread && it.nomor_pengajuan) {
+    if (it.nomor_pengajuan) {
       try {
-        var found = GmailApp.search('subject:"' + String(it.nomor_pengajuan).replace(/"/g, '') + '"', 0, 1);
-        if (found.length > 0) thread = found[0];
-      } catch (e) { thread = null; }
+        var found = GmailApp.search('subject:"' + String(it.nomor_pengajuan).replace(/"/g, '') + '"', 0, 10);
+        found.forEach(function(th) { addThread(th); });
+      } catch (e) {}
     }
-    if (!thread) return;
+    if (threadsToScan.length === 0) return;
 
-    var msgs = thread.getMessages();
-    for (var i = 0; i < msgs.length; i++) {
-      var m = msgs[i];
-      var mId = m.getId();
-      if (known[mId]) continue;
-      // Skip original outbound proposal message (index 0)
-      if (i === 0) continue;
-      var bodyText = stripQuotedReply_(m.getPlainBody());
-      var attNames = m.getAttachments().map(function(a) { return a.getName(); });
-      replies.push({
-        pengajuan_id: it.pengajuan_id,
-        thread_id: thread.getId(),
-        message_id: mId,
-        from: m.getFrom(),
-        date: Utilities.formatDate(m.getDate(), 'Asia/Jakarta', 'yyyy-MM-dd HH:mm:ss'),
-        body: bodyText || '(Balasan email tanpa teks)',
-        attachment_names: attNames
-      });
-    }
+    var myEmail = '';
+    try { myEmail = String(Session.getActiveUser().getEmail() || '').toLowerCase(); } catch (e) {}
+
+    threadsToScan.forEach(function(thread) {
+      var thId = thread.getId();
+      var msgs = thread.getMessages();
+      var isOriginalOutboundThread = Boolean(it.thread_id && thId === String(it.thread_id));
+      for (var i = 0; i < msgs.length; i++) {
+        var m = msgs[i];
+        var mId = m.getId();
+        if (known[mId]) continue;
+        // Skip original outbound proposal message on index 0
+        if (i === 0) {
+          var fromLower = String(m.getFrom() || '').toLowerCase();
+          var subjLower = String(m.getSubject() || '').toLowerCase();
+          if (isOriginalOutboundThread || (myEmail && fromLower.indexOf(myEmail) !== -1 && subjLower.indexOf('[sipose]') !== -1)) {
+            continue;
+          }
+        }
+        var bodyText = stripQuotedReply_(m.getPlainBody());
+        var attNames = m.getAttachments().map(function(a) { return a.getName(); });
+        replies.push({
+          pengajuan_id: it.pengajuan_id,
+          thread_id: thId,
+          message_id: mId,
+          from: m.getFrom(),
+          date: Utilities.formatDate(m.getDate(), 'Asia/Jakarta', 'yyyy-MM-dd HH:mm:ss'),
+          body: bodyText || '(Balasan email tanpa teks)',
+          attachment_names: attNames
+        });
+      }
+    });
   });
 
   return jsonOut_({
@@ -865,13 +884,7 @@ export function PengaturanView({
         icon={Settings}
         eyebrow="Konfigurasi Inti & Integrasi Google Sheets"
         title="Pengaturan Sistem & Database"
-        description={
-          <>
-            Kelola identitas sekolah, koneksi Google Sheets{' '}
-            <span className="font-mono font-semibold text-white">DatabaseSipose</span>, bridge GAS, serta
-            pembacaan sheet rujukan <span className="font-mono font-semibold text-white">USULAN_GURU</span>.
-          </>
-        }
+        description="Kelola identitas sekolah, tahun anggaran aktif, koneksi database, serta sinkronisasi data dan email pengajuan secara terpusat."
         actions={
           !googleToken ? (
             <button

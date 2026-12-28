@@ -34,6 +34,74 @@ interface ToastMessage {
   text: string;
 }
 
+const AUTH_TOKEN_KEY = 'sipose_auth_token_v1';
+const AUTH_USER_KEY = 'sipose_auth_user_v1';
+const ACTIVE_VIEW_KEY = 'sipose_active_view_v1';
+
+const VALID_VIEWS = new Set<ViewKey>([
+  'dashboard',
+  'riwayat',
+  'usulan',
+  'pengajuan',
+  'review-kurikulum',
+  'review-kesiswaan',
+  'review-kepsek',
+  'review-yayasan',
+  'rapbs',
+  'laporan',
+  'users',
+  'pengaturan',
+]);
+
+function readStoredView(): ViewKey {
+  try {
+    const raw = localStorage.getItem(ACTIVE_VIEW_KEY);
+    if (raw && VALID_VIEWS.has(raw as ViewKey)) return raw as ViewKey;
+  } catch {
+    // ignore
+  }
+  return 'dashboard';
+}
+
+function writeStoredView(view: ViewKey) {
+  try {
+    localStorage.setItem(ACTIVE_VIEW_KEY, view);
+  } catch {
+    // ignore
+  }
+}
+
+function readStoredSession(): { token: string; user: UserPublic | null } | null {
+  try {
+    const token = localStorage.getItem(AUTH_TOKEN_KEY)?.trim();
+    if (!token) return null;
+    const rawUser = localStorage.getItem(AUTH_USER_KEY);
+    const user = rawUser ? (JSON.parse(rawUser) as UserPublic) : null;
+    return { token, user };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSession(token: string, user: UserPublic) {
+  try {
+    localStorage.setItem(AUTH_TOKEN_KEY, token);
+    localStorage.setItem(AUTH_USER_KEY, JSON.stringify(user));
+  } catch {
+    // ignore
+  }
+}
+
+function clearStoredSession() {
+  try {
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+    localStorage.removeItem(AUTH_USER_KEY);
+    localStorage.removeItem(ACTIVE_VIEW_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 export default function App() {
   const [authInitialized, setAuthInitialized] = useState<boolean | null>(null);
   const [brandSettings, setBrandSettings] = useState<{
@@ -43,7 +111,7 @@ export default function App() {
   }>({});
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserPublic | null>(null);
-  const [activeView, setActiveView] = useState<ViewKey>('dashboard');
+  const [activeView, setActiveView] = useState<ViewKey>(() => readStoredView());
 
   const [loadingData, setLoadingData] = useState(false);
   const [dashboard, setDashboard] = useState<DashboardResponse | null>(null);
@@ -66,22 +134,9 @@ export default function App() {
     }, 4500);
   }, []);
 
-  useEffect(() => {
-    apiRequest<{
-      initialized: boolean;
-      nama_sekolah?: string;
-      nama_yayasan?: string;
-      tahun_ajaran?: string;
-    }>('/api/auth/status')
-      .then((res) => {
-        setAuthInitialized(res.initialized);
-        setBrandSettings({
-          nama_sekolah: res.nama_sekolah,
-          nama_yayasan: res.nama_yayasan,
-          tahun_ajaran: res.tahun_ajaran,
-        });
-      })
-      .catch(() => setAuthInitialized(true));
+  const selectView = useCallback((view: ViewKey) => {
+    setActiveView(view);
+    writeStoredView(view);
   }, []);
 
   const loadAllData = useCallback(
@@ -127,7 +182,13 @@ export default function App() {
           setUsersList([]);
         }
       } catch (err) {
-        notify('error', err instanceof Error ? err.message : 'Gagal memuat data SIPOSE.');
+        const msg = err instanceof Error ? err.message : 'Gagal memuat data SIPOSE.';
+        if (/sesi login telah berakhir|sesi tidak ditemukan/i.test(msg)) {
+          clearStoredSession();
+          setToken(null);
+          setUser(null);
+        }
+        notify('error', msg);
       } finally {
         setLoadingData(false);
       }
@@ -135,7 +196,57 @@ export default function App() {
     [notify]
   );
 
+  useEffect(() => {
+    let active = true;
+    async function bootstrapSession() {
+      const saved = readStoredSession();
+      try {
+        const statusRes = await apiRequest<{
+          initialized: boolean;
+          nama_sekolah?: string;
+          nama_yayasan?: string;
+          tahun_ajaran?: string;
+        }>('/api/auth/status');
+        if (!active) return;
+        setBrandSettings({
+          nama_sekolah: statusRes.nama_sekolah,
+          nama_yayasan: statusRes.nama_yayasan,
+          tahun_ajaran: statusRes.tahun_ajaran,
+        });
+
+        if (saved?.token) {
+          try {
+            const meRes = await apiRequest<{ success: boolean; user: UserPublic }>('/api/auth/me', {
+              token: saved.token,
+            });
+            if (!active) return;
+            const restoredView = readStoredView();
+            setToken(saved.token);
+            setUser(meRes.user);
+            writeStoredSession(saved.token, meRes.user);
+            setActiveView(restoredView);
+            setAuthInitialized(true);
+            loadAllData(saved.token, meRes.user);
+            return;
+          } catch {
+            clearStoredSession();
+          }
+        }
+        setAuthInitialized(statusRes.initialized);
+      } catch {
+        if (!active) return;
+        setAuthInitialized(true);
+      }
+    }
+    bootstrapSession();
+    return () => {
+      active = false;
+    };
+  }, [loadAllData]);
+
   function handleAuthenticated(newToken: string, newUser: UserPublic) {
+    writeStoredSession(newToken, newUser);
+    writeStoredView('dashboard');
     setToken(newToken);
     setUser(newUser);
     setAuthInitialized(true);
@@ -145,8 +256,14 @@ export default function App() {
   }
 
   function handleLogout() {
+    const prevToken = token;
+    clearStoredSession();
+    if (prevToken) {
+      apiRequest('/api/auth/logout', { method: 'POST', token: prevToken }).catch(() => {});
+    }
     setToken(null);
     setUser(null);
+    setActiveView('dashboard');
     setDashboard(null);
     setUsulanList([]);
     setPengajuanList([]);
@@ -265,7 +382,7 @@ export default function App() {
         <AppShell
           user={user}
           activeView={activeView}
-          onSelectView={setActiveView}
+          onSelectView={selectView}
           onLogout={handleLogout}
           tahunAjaran={dashboard?.settings.tahun_ajaran || '2026/2027'}
           namaSekolah={dashboard?.settings.nama_sekolah || 'SMPIT PONDOK DUTA'}
@@ -303,8 +420,9 @@ export default function App() {
             <DashboardView
               user={user}
               data={dashboard}
+              pengajuanList={pengajuanList}
               loading={loadingData}
-              onNavigate={setActiveView}
+              onNavigate={selectView}
             />
           )}
           {activeView === 'riwayat' && (
@@ -318,7 +436,7 @@ export default function App() {
               externalReferrals={externalReferrals}
               connectedDatabases={connectedDatabases}
               mainSpreadsheetId={dashboard?.settings.spreadsheet_id}
-              onNavigateSettings={() => setActiveView('pengaturan')}
+              onNavigateSettings={() => selectView('pengaturan')}
               onRefresh={refreshAfterMutation}
               onNotify={notify}
             />

@@ -3,11 +3,13 @@ import {
   Archive,
   ArrowUpRight,
   CheckCircle2,
+  Download,
   ExternalLink,
   FileUp,
   Inbox,
   Link2,
   Mail,
+  MessageSquareText,
   Paperclip,
   Plus,
   RefreshCw,
@@ -18,14 +20,18 @@ import {
 } from 'lucide-react';
 import {
   apiRequest,
+  downloadProtectedFile,
+  extractEmailReplies,
   formatDisplayDate,
   formatFileSize,
   formatRupiah,
+  getGmailThreadUrl,
   readFileAsBase64,
 } from '../lib/api';
 import type {
   AppSettings,
   ExternalReferralItem,
+  LampiranFile,
   PengajuanItem,
   RapbsItem,
   SumberDanaType,
@@ -67,6 +73,7 @@ interface InboxTarget {
   catatanKepsek?: string;
   catatanYayasan?: string;
   alasanRevisi?: string;
+  existingLampiran?: LampiranFile[];
   defaultTujuan?: 'KEPALA SEKOLAH' | 'KURIKULUM' | 'KESISWAAN';
 }
 
@@ -85,6 +92,7 @@ export function PengajuanTuView({
   onNotify,
 }: PengajuanTuViewProps) {
   const [selected, setSelected] = useState<InboxTarget | null>(null);
+  const [nomorPengajuanInput, setNomorPengajuanInput] = useState('');
   const [rapbsId, setRapbsId] = useState('');
   const [sumberDana, setSumberDana] = useState<SumberDanaType>('BOS');
   const [nominalBos, setNominalBos] = useState('0');
@@ -105,6 +113,7 @@ export function PengajuanTuView({
   const [escalateBusy, setEscalateBusy] = useState(false);
 
   const [syncingReplies, setSyncingReplies] = useState(false);
+  const [replyDetailTarget, setReplyDetailTarget] = useState<PengajuanItem | null>(null);
   const [resendTarget, setResendTarget] = useState<PengajuanItem | null>(null);
   const [resendTo, setResendTo] = useState('');
   const [resendCc, setResendCc] = useState('');
@@ -206,6 +215,7 @@ export function PengajuanTuView({
       catatanDefault: '',
       defaultTujuan: 'KEPALA SEKOLAH',
     });
+    setNomorPengajuanInput('');
     setRapbsId('');
     setSumberDana(u.sumber_dana_usulan);
     setNominalBos(
@@ -244,8 +254,10 @@ export function PengajuanTuView({
       catatanYayasan: p.catatan_yayasan,
       alasanRevisi:
         p.catatan_yayasan || p.catatan_kepsek || p.catatan_kurikulum || p.catatan_kesiswaan,
+      existingLampiran: p.lampiran || [],
       defaultTujuan: inferredTujuan,
     });
+    setNomorPengajuanInput(p.nomor_pengajuan || '');
     setRapbsId(p.rapbs_id);
     setSumberDana(p.sumber_dana);
     setNominalBos(String(p.nominal_riil_bos));
@@ -277,6 +289,11 @@ export function PengajuanTuView({
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!selected) return;
+    const trimmedNomor = nomorPengajuanInput.trim();
+    if (!trimmedNomor) {
+      onNotify('error', 'Nomor Pengajuan wajib diisi secara manual.');
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await apiRequest<{ success: boolean; message: string }>(
@@ -287,6 +304,7 @@ export function PengajuanTuView({
           body: {
             usulan_id: selected.usulanId,
             pengajuan_id: selected.pengajuanId,
+            nomor_pengajuan: trimmedNomor,
             rapbs_id: rapbsId,
             jenis_sumber_dana: sumberDana,
             nominal_riil_bos: sumberDana === 'Kas Sekolah' ? 0 : Number(nominalBos) || 0,
@@ -505,7 +523,7 @@ export function PengajuanTuView({
         tone="emerald"
         icon={Paperclip}
         eyebrow="Verifikasi & Administrasi Anggaran"
-        title="Manajemen Pengajuan Resmi (Tata Usaha)"
+        title="Manajemen Pengajuan"
         description="Verifikasi usulan masuk, terima seluruh hasil review Kepala Sekolah (Setuju, Pending, Revisi, atau Tolak), dan naikkan pengajuan yang disetujui ke Direksi Yayasan."
         actions={
           <div className="flex flex-wrap items-center gap-2">
@@ -586,6 +604,12 @@ export function PengajuanTuView({
                         <div className="text-xs text-slate-600 mt-0.5 whitespace-pre-line line-clamp-2">
                           {lastReviewerNote}
                         </div>
+                        {p.lampiran.length > 0 && (
+                          <div className="mt-1 inline-flex items-center gap-1 rounded-md bg-teal-50 border border-teal-200/80 px-1.5 py-0.5 text-[10.5px] font-medium text-teal-700">
+                            <Paperclip className="h-3 w-3" />
+                            <span>{p.lampiran.length} lampiran terbawa</span>
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
                         {formatRupiah(p.nominal_pengajuan)}
@@ -716,6 +740,7 @@ export function PengajuanTuView({
                   <th className="py-2.5 px-4">Program &amp; Penerima</th>
                   <th className="py-2.5 px-4">Salinan Drive</th>
                   <th className="py-2.5 px-4">Status Email</th>
+                  <th className="py-2.5 px-4">Balasan Masuk</th>
                   <th className="py-2.5 px-4 text-right">Aksi</th>
                 </tr>
               </thead>
@@ -723,6 +748,8 @@ export function PengajuanTuView({
                 {sentToYayasanList.map((p) => {
                   const status = p.email_yayasan_status || 'TIDAK_DIKIRIM';
                   const copyCount = p.copied_drive_files?.length || 0;
+                  const replies = extractEmailReplies(p.catatan_yayasan);
+                  const latestReply = replies.length > 0 ? replies[replies.length - 1] : null;
                   return (
                     <tr key={p.pengajuan_id} className="hover:bg-blue-50/20">
                       <td className="py-3 px-4 whitespace-nowrap">
@@ -769,6 +796,28 @@ export function PengajuanTuView({
                           <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
                             Belum Dikirim
                           </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        {latestReply ? (
+                          <button
+                            type="button"
+                            onClick={() => setReplyDetailTarget(p)}
+                            className="text-left group max-w-[260px] rounded-lg border border-indigo-200/80 bg-indigo-50/70 px-2.5 py-1.5 hover:bg-indigo-100/70 transition-colors"
+                          >
+                            <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700">
+                              <MessageSquareText className="h-3 w-3 shrink-0" />
+                              <span>{replies.length} balasan masuk</span>
+                            </div>
+                            <div className="text-[11px] text-slate-700 truncate mt-0.5">
+                              {latestReply.body.replace(/\s+/g, ' ')}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500 mt-0.5 truncate">
+                              {latestReply.sender} · {formatDisplayDate(latestReply.timestamp)}
+                            </div>
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">Belum ada balasan</span>
                         )}
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
@@ -979,6 +1028,24 @@ export function PengajuanTuView({
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Nomor Pengajuan <span className="text-rose-500">*</span>
+              </label>
+              <input
+                type="text"
+                required
+                value={nomorPengajuanInput}
+                onChange={(e) => setNomorPengajuanInput(e.target.value)}
+                placeholder={`Contoh: SIPOSE/${selected.unit}/${new Date().getFullYear()}/0001`}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none"
+              />
+              <p className="mt-1 text-[11px] text-slate-500">
+                Diisi manual oleh TU (harus unik). Nomor ini digunakan untuk pelacakan &amp;
+                pencocokan balasan email Yayasan.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
                 Pos Anggaran RAPBS
               </label>
               <select
@@ -1090,9 +1157,33 @@ export function PengajuanTuView({
               </div>
             </div>
 
+            {selected.mode === 'revisi' && (selected.existingLampiran?.length || 0) > 0 && (
+              <div className="rounded-xl border border-teal-200/80 bg-teal-50/50 p-3 space-y-2">
+                <div className="text-xs font-semibold text-teal-900 inline-flex items-center gap-1.5">
+                  <Paperclip className="h-3.5 w-3.5" />
+                  <span>Lampiran Sebelumnya ({selected.existingLampiran!.length} berkas · tetap terbawa)</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {selected.existingLampiran!.map((f) => (
+                    <button
+                      key={f.dokumen_id}
+                      type="button"
+                      onClick={() => downloadProtectedFile(f.stored_name, f.nama_file, token)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-50"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span className="truncate max-w-[200px]">{f.nama_file}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Unggah Lampiran Proposal / RAB (Maks. 5 file, @5MB)
+                {selected.mode === 'revisi'
+                  ? 'Unggah Lampiran Tambahan (Opsional, @5MB)'
+                  : 'Unggah Lampiran Proposal / RAB (Maks. 5 file, @5MB)'}
               </label>
               <label className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-4 text-xs font-medium text-slate-600 hover:border-teal-500 hover:bg-teal-50/40 cursor-pointer transition-colors">
                 <FileUp className="h-4 w-4 text-teal-700" />
@@ -1245,6 +1336,30 @@ export function PengajuanTuView({
                 ))}
               </div>
             </div>
+
+            {escalateTarget.lampiran.length > 0 && (
+              <div className="rounded-xl border border-teal-200/80 bg-teal-50/50 p-3 space-y-2">
+                <div className="text-xs font-semibold text-teal-900 inline-flex items-center gap-1.5">
+                  <Paperclip className="h-3.5 w-3.5" />
+                  <span>
+                    Lampiran Pengajuan ({escalateTarget.lampiran.length} berkas · selalu terbawa)
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {escalateTarget.lampiran.map((f) => (
+                    <button
+                      key={f.dokumen_id}
+                      type="button"
+                      onClick={() => downloadProtectedFile(f.stored_name, f.nama_file, token)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-50"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span className="truncate max-w-[200px]">{f.nama_file}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -1419,7 +1534,8 @@ export function PengajuanTuView({
                       ))}
 
                       <div className="text-[11px] text-slate-600">
-                        Lampiran unggahan lokal yang ikut dikirim: <strong>{escalateTarget.lampiran.length + escalateFiles.length} berkas</strong>.
+                        Total lampiran yang akan dikirim langsung sebagai <strong>file email</strong> (bukan link Drive):{' '}
+                        <strong>{escalateTarget.lampiran.length + escalateFiles.length} berkas</strong>.
                       </div>
                     </div>
                   </div>
@@ -1501,10 +1617,34 @@ export function PengajuanTuView({
               </div>
             </div>
 
+            {resendTarget.lampiran.length > 0 && (
+              <div className="rounded-xl border border-teal-200/80 bg-teal-50/50 p-3 space-y-2">
+                <div className="text-xs font-semibold text-teal-900 inline-flex items-center gap-1.5">
+                  <Paperclip className="h-3.5 w-3.5" />
+                  <span>
+                    Lampiran File Email ({resendTarget.lampiran.length} berkas · dilampirkan langsung sebagai file)
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {resendTarget.lampiran.map((f) => (
+                    <button
+                      key={f.dokumen_id}
+                      type="button"
+                      onClick={() => downloadProtectedFile(f.stored_name, f.nama_file, token)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-50"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span className="truncate max-w-[200px]">{f.nama_file}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-slate-700">
-                  Link Lampiran Google Drive (otomatis disalin &amp; dilampirkan)
+                  Link Google Drive Tambahan (opsional, ikut dilampirkan sebagai file)
                 </span>
                 <button
                   type="button"
@@ -1519,7 +1659,7 @@ export function PengajuanTuView({
               </div>
               {resendDriveLinks.length === 0 && (
                 <div className="text-[11px] text-slate-500">
-                  Belum ada link Google Drive. Hanya {resendTarget.lampiran.length} berkas unggahan lokal yang akan dilampirkan.
+                  {resendTarget.lampiran.length} berkas lampiran pengajuan akan dikirim langsung sebagai file email (bukan link Drive).
                 </div>
               )}
               {resendDriveLinks.map((row, idx) => (
@@ -1649,6 +1789,28 @@ export function PengajuanTuView({
                 telah dikembalikan ke sisa pagu unit.
               </div>
             </div>
+
+            {rejectTarget.lampiran.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5">
+                  <Paperclip className="h-3.5 w-3.5" />
+                  <span>Lampiran Dokumen ({rejectTarget.lampiran.length} berkas · tetap tersimpan)</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {rejectTarget.lampiran.map((f) => (
+                    <button
+                      key={f.dokumen_id}
+                      type="button"
+                      onClick={() => downloadProtectedFile(f.stored_name, f.nama_file, token)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-50"
+                    >
+                      <Download className="h-3 w-3" />
+                      <span className="truncate max-w-[200px]">{f.nama_file}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <NoteHistoryPanel
               token={token}
@@ -1793,6 +1955,79 @@ export function PengajuanTuView({
             </div>
           </div>
         )}
+      </Modal>
+
+      {/* Modal Detail Balasan Email Masuk Yayasan */}
+      <Modal
+        open={Boolean(replyDetailTarget)}
+        onClose={() => setReplyDetailTarget(null)}
+        title="Riwayat Balasan Email Yayasan"
+        subtitle={
+          replyDetailTarget
+            ? `${replyDetailTarget.nomor_pengajuan} · ${replyDetailTarget.nama_program}`
+            : undefined
+        }
+        maxWidthClass="max-w-lg"
+      >
+        {replyDetailTarget && (() => {
+          const gmailUrl = getGmailThreadUrl(
+            replyDetailTarget.gmail_thread_id,
+            replyDetailTarget.nomor_pengajuan
+          );
+          return (
+            <div className="space-y-3">
+              {gmailUrl && (
+                <a
+                  href={gmailUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 transition-colors"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>Buka Percakapan Email di Gmail</span>
+                </a>
+              )}
+              {extractEmailReplies(replyDetailTarget.catatan_yayasan).map((rep, idx) => (
+                <div
+                  key={`${rep.timestamp}-${idx}`}
+                  className="rounded-xl border border-indigo-200/80 bg-indigo-50/50 p-3.5 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-indigo-900">{rep.sender}</span>
+                    <span className="font-mono text-slate-500">
+                      {formatDisplayDate(rep.timestamp)}
+                    </span>
+                  </div>
+                  <p className="text-sm text-slate-800 whitespace-pre-wrap leading-relaxed">
+                    {rep.body}
+                  </p>
+                  {gmailUrl && (
+                    <div className="pt-1 flex justify-end">
+                      <a
+                        href={gmailUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 hover:text-indigo-900 hover:underline"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        <span>Lihat rincian di Gmail</span>
+                      </a>
+                    </div>
+                  )}
+                </div>
+              ))}
+              <div className="pt-2 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setReplyDetailTarget(null)}
+                  className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </Modal>
     </div>
   );

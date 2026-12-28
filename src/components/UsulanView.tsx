@@ -407,12 +407,7 @@ export function UsulanView({
         icon={Send}
         eyebrow="Perencanaan & Aspirasi Program"
         title="Usulan Program Internal"
-        description={
-          <>
-            Ajukan rencana program kerja unit atau lihat rujukan aspirasi guru dari sheet{' '}
-            <span className="font-mono font-semibold text-white">USULAN_GURU</span>.
-          </>
-        }
+        description="Ajukan rencana program kerja unit, pantau daftar usulan yang masuk, serta tinjau rujukan eksternal sebelum diteruskan ke tahap pengajuan."
         actions={
           <button
             type="button"
@@ -436,7 +431,7 @@ export function UsulanView({
               : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
-          <span>Daftar Usulan SIPOSE</span>
+          <span>Daftar Usulan</span>
           <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-xs font-mono tabular-nums text-slate-700">
             {usulanList.length}
           </span>
@@ -452,7 +447,7 @@ export function UsulanView({
           }`}
         >
           <Database className="h-4 w-4" />
-          <span>Rujukan Eksternal (Portal Guru)</span>
+          <span>Rujukan Eksternal</span>
           <span className="rounded-md bg-amber-50 border border-amber-200 px-1.5 py-0.5 text-xs font-mono tabular-nums text-amber-700">
             {externalReferrals.length}
           </span>

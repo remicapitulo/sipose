@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
-import { Building2, CheckCheck, Download, ExternalLink, FileSignature, RefreshCw, RotateCcw, X } from 'lucide-react';
-import { apiRequest, downloadProtectedFile, formatDisplayDate, formatRupiah } from '../lib/api';
+import { Building2, CheckCheck, Download, ExternalLink, FileSignature, MessageSquareText, RefreshCw, RotateCcw, X } from 'lucide-react';
+import { apiRequest, downloadProtectedFile, extractEmailReplies, formatDisplayDate, formatRupiah, getGmailThreadUrl } from '../lib/api';
 import type { PengajuanItem } from '../types/sipose';
 import { Modal } from './Modal';
 import { NoteHistoryPanel } from './NoteHistoryPanel';
@@ -14,6 +14,16 @@ interface ReviewYayasanViewProps {
   onNotify: (type: 'success' | 'error', text: string) => void;
 }
 
+function getShortKepsekNote(raw: string | undefined | null): string {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  const cleaned = text
+    .replace(/\[[^\]]+\]\s*[^:\n]*:\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned;
+}
+
 export function ReviewYayasanView({
   token,
   pengajuanList,
@@ -25,6 +35,7 @@ export function ReviewYayasanView({
   const [catatan, setCatatan] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [syncingReplies, setSyncingReplies] = useState(false);
+  const [replyDetailTarget, setReplyDetailTarget] = useState<PengajuanItem | null>(null);
 
   async function handleSyncEmailReplies() {
     setSyncingReplies(true);
@@ -115,62 +126,106 @@ export function ReviewYayasanView({
 
       <div className="bg-white border border-slate-200/80 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.04),0_6px_20px_-10px_rgba(15,23,42,0.05)] overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
+          <table className="w-full min-w-[780px] text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
-                <th className="py-3 px-4">No. Pengajuan</th>
-                <th className="py-3 px-4">Unit</th>
+                <th className="py-3 px-4 w-[180px] whitespace-nowrap">No. Pengajuan</th>
                 <th className="py-3 px-4">Program Kerja</th>
-                <th className="py-3 px-4">Sumber Dana</th>
-                <th className="py-3 px-4">Pos RAPBS</th>
-                <th className="py-3 px-4 text-right">Anggaran Diajukan</th>
-                <th className="py-3 px-4 text-right">Aksi</th>
+                <th className="py-3 px-4 w-[160px] text-right whitespace-nowrap">Anggaran</th>
+                <th className="py-3 px-4 w-[230px] whitespace-nowrap">Balasan Email</th>
+                <th className="py-3 px-4 w-[124px] text-right whitespace-nowrap">Aksi</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
               {queue.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="py-12 text-center text-slate-500 text-sm">
+                  <td colSpan={5} className="py-12 text-center text-slate-500 text-sm">
                     Semua dokumen dari unit telah selesai diproses Yayasan.
                   </td>
                 </tr>
               ) : (
-                queue.map((item) => (
-                  <tr key={item.pengajuan_id} className="hover:bg-slate-50/80 transition-colors">
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      <div className="font-mono text-xs font-semibold text-slate-800">
-                        {item.nomor_pengajuan}
-                      </div>
-                      <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                        {formatDisplayDate(item.tanggal_pengajuan)}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-xs font-semibold text-slate-700">{item.unit}</td>
-                    <td className="py-3 px-4">
-                      <div className="font-semibold text-slate-900">{item.nama_program}</div>
-                      <div className="text-xs text-slate-500 mt-0.5">
-                        Kepsek: {item.catatan_kepsek || '-'}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4">
-                      <SumberDanaTag sumber={item.sumber_dana} />
-                    </td>
-                    <td className="py-3 px-4 text-xs text-slate-600">{item.nama_pos_anggaran}</td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-teal-700 whitespace-nowrap">
-                      {formatRupiah(item.nominal_pengajuan)}
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => openOtorisasi(item)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
-                      >
-                        <FileSignature className="h-3.5 w-3.5" />
-                        Otorisasi
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                queue.map((item) => {
+                  const replies = extractEmailReplies(item.catatan_yayasan);
+                  const latestReply = replies.length > 0 ? replies[replies.length - 1] : null;
+                  const kepsekPreview = getShortKepsekNote(item.catatan_kepsek);
+                  return (
+                    <tr
+                      key={item.pengajuan_id}
+                      className="hover:bg-slate-50/80 transition-colors align-top"
+                    >
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        <div className="font-mono text-xs font-semibold text-slate-800">
+                          {item.nomor_pengajuan}
+                        </div>
+                        <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500">
+                          <span className="font-semibold text-slate-700">{item.unit}</span>
+                          <span className="text-slate-300">·</span>
+                          <span className="font-mono text-slate-400">
+                            {formatDisplayDate(item.tanggal_pengajuan, { includeTime: false })}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="font-semibold text-slate-900 leading-snug">
+                          {item.nama_program}
+                        </div>
+                        <div className="text-xs text-slate-500 mt-0.5 line-clamp-1">
+                          {item.nama_pos_anggaran || '-'}
+                        </div>
+                        {kepsekPreview && (
+                          <div
+                            title={item.catatan_kepsek}
+                            className="mt-1 text-[11px] text-slate-500 line-clamp-1"
+                          >
+                            <span className="font-medium text-slate-600">Kepsek:</span>{' '}
+                            {kepsekPreview}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                        <div className="font-mono tabular-nums font-bold text-teal-700 text-sm">
+                          {formatRupiah(item.nominal_pengajuan)}
+                        </div>
+                        <div className="mt-1.5 flex justify-end">
+                          <SumberDanaTag sumber={item.sumber_dana} />
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4">
+                        {latestReply ? (
+                          <button
+                            type="button"
+                            onClick={() => setReplyDetailTarget(item)}
+                            className="w-full text-left rounded-lg border border-indigo-200/80 bg-indigo-50/70 px-2.5 py-1.5 hover:bg-indigo-100/70 transition-colors"
+                          >
+                            <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700">
+                              <MessageSquareText className="h-3 w-3 shrink-0" />
+                              <span>{replies.length} balasan masuk</span>
+                            </div>
+                            <div className="text-[11px] text-slate-700 truncate mt-0.5">
+                              {latestReply.body.replace(/\s+/g, ' ')}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500 mt-0.5 truncate">
+                              {latestReply.sender.replace(/\s*<[^>]+>/, '')} ·{' '}
+                              {formatDisplayDate(latestReply.timestamp, { includeTime: false })}
+                            </div>
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">Belum ada balasan</span>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openOtorisasi(item)}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                        >
+                          <FileSignature className="h-3.5 w-3.5" />
+                          Otorisasi
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -306,6 +361,79 @@ export function ReviewYayasanView({
             </div>
           </div>
         )}
+      </Modal>
+
+      {/* Modal Detail Balasan Email Masuk Yayasan */}
+      <Modal
+        open={Boolean(replyDetailTarget)}
+        onClose={() => setReplyDetailTarget(null)}
+        title="Riwayat Balasan Email Yayasan"
+        subtitle={
+          replyDetailTarget
+            ? `${replyDetailTarget.nomor_pengajuan} · ${replyDetailTarget.nama_program}`
+            : undefined
+        }
+        maxWidthClass="max-w-lg"
+      >
+        {replyDetailTarget && (() => {
+          const gmailUrl = getGmailThreadUrl(
+            replyDetailTarget.gmail_thread_id,
+            replyDetailTarget.nomor_pengajuan
+          );
+          return (
+            <div className="space-y-3">
+              {gmailUrl && (
+                <a
+                  href={gmailUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 transition-colors"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>Buka Percakapan Email di Gmail</span>
+                </a>
+              )}
+              {extractEmailReplies(replyDetailTarget.catatan_yayasan).map((rep, idx) => (
+                <div
+                  key={`${rep.timestamp}-${idx}`}
+                  className="rounded-xl border border-indigo-200/80 bg-indigo-50/50 p-3.5 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-indigo-900">{rep.sender}</span>
+                    <span className="font-mono text-slate-500">
+                      {formatDisplayDate(rep.timestamp)}
+                    </span>
+                  </div>
+                  <p className="text-sm text-slate-800 whitespace-pre-wrap leading-relaxed">
+                    {rep.body}
+                  </p>
+                  {gmailUrl && (
+                    <div className="pt-1 flex justify-end">
+                      <a
+                        href={gmailUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 hover:text-indigo-900 hover:underline"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        <span>Lihat rincian di Gmail</span>
+                      </a>
+                    </div>
+                  )}
+                </div>
+              ))}
+              <div className="pt-2 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setReplyDetailTarget(null)}
+                  className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+          );
+        })()}
       </Modal>
     </div>
   );

@@ -1351,7 +1351,8 @@ async function pushUsulanGuruToGas(db: StaticDatabase): Promise<{ pushed: boolea
 function getSessionUser(db: StaticDatabase, token?: string | null): UserPublic {
   if (!token) throw new Error('Sesi tidak ditemukan. Silakan login kembali.');
   try {
-    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(SESSION_STORAGE_KEY) || sessionStorage.getItem(SESSION_STORAGE_KEY);
     if (raw) {
       const sess = JSON.parse(raw) as { token: string; user_id: string };
       if (sess.token === token) {
@@ -1366,8 +1367,27 @@ function getSessionUser(db: StaticDatabase, token?: string | null): UserPublic {
 }
 
 function saveSession(token: string, userId: string): void {
+  const payload = JSON.stringify({ token, user_id: userId });
   try {
-    sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ token, user_id: userId }));
+    localStorage.setItem(SESSION_STORAGE_KEY, payload);
+  } catch {
+    // ignore
+  }
+  try {
+    sessionStorage.setItem(SESSION_STORAGE_KEY, payload);
+  } catch {
+    // ignore
+  }
+}
+
+function clearSession(): void {
+  try {
+    localStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  try {
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
   } catch {
     // ignore
   }
@@ -1472,6 +1492,18 @@ async function uploadAttachmentsViaGas(
   });
 }
 
+function mergeLampiran(existing: LampiranFile[] = [], incoming: LampiranFile[] = []): LampiranFile[] {
+  const seen = new Set<string>();
+  const merged: LampiranFile[] = [];
+  for (const f of [...existing, ...incoming]) {
+    const key = f.dokumen_id || `${f.stored_name}:${f.nama_file}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(f);
+  }
+  return merged;
+}
+
 async function sendYayasanEmail(
   db: StaticDatabase,
   item: PengajuanItem,
@@ -1491,22 +1523,25 @@ async function sendYayasanEmail(
     return { sent: false, copiedFiles: [], failedDriveFiles: [], error: 'Alamat email Yayasan tidak valid.' };
   }
 
-  // Include both newly picked local files AND already uploaded Drive files stored on item.lampiran
-  const mergedDriveLinks = [...options.driveLinks];
-  const seenIds = new Set(mergedDriveLinks.map((d) => d.file_id));
+  // Always attach ALL existing proposal Drive files as REAL email attachments (not Drive links)
+  const attachmentDriveFiles: Array<{ name: string; file_id: string; mime_type?: string }> = [];
+  const seenIds = new Set<string>();
   for (const att of item.lampiran || []) {
-    if (att.stored_name.startsWith('drive:')) {
-      const fid = att.stored_name.slice(6);
+    if (att.stored_name && att.stored_name.startsWith('drive:')) {
+      const fid = att.stored_name.slice(6).trim();
       if (fid && !seenIds.has(fid)) {
         seenIds.add(fid);
-        mergedDriveLinks.push({
-          label: att.nama_file,
-          url: `https://drive.google.com/file/d/${fid}/view`,
+        attachmentDriveFiles.push({
+          name: att.nama_file || 'lampiran',
           file_id: fid,
+          mime_type: att.mime_type || 'application/octet-stream',
         });
       }
     }
   }
+
+  // Optional extra Drive links added by TU are also fetched and attached as real files
+  const extraDriveLinks = (options.driveLinks || []).filter((d) => d.file_id && !seenIds.has(d.file_id));
 
   const localFiles = (options.localFiles || []).map((f) => {
     const match = String(f.base64).match(/^data:([^;]+);base64,(.+)$/);
@@ -1544,8 +1579,10 @@ async function sendYayasanEmail(
         cc: options.cc.join(', '),
         subject,
         drive_folder_id: extractDriveId(db.settings.drive_copy_folder_id || db.settings.drive_root_folder_id || ''),
-        drive_links: mergedDriveLinks,
+        attachment_drive_files: attachmentDriveFiles,
+        drive_links: extraDriveLinks,
         local_files: localFiles,
+        attach_files_only: true,
       },
     })) as {
       success?: boolean;
@@ -1686,9 +1723,20 @@ export async function staticGasApiRequest<T>(
     return { success: true, token, user: toPublicUser(matched) } as T;
   }
 
+  // --- AUTH LOGOUT ---
+  if (path === '/api/auth/logout' && method === 'POST') {
+    clearSession();
+    return { success: true } as T;
+  }
+
   // Authenticated routes
   const db = loadDb();
   const user = getSessionUser(db, options.token);
+
+  // --- AUTH ME ---
+  if (path === '/api/auth/me' && method === 'GET') {
+    return { success: true, user } as T;
+  }
 
   // --- DASHBOARD ---
   if (path === '/api/dashboard' && method === 'GET') {
@@ -1851,10 +1899,22 @@ export async function staticGasApiRequest<T>(
     const uploaded = await uploadAttachmentsViaGas(db, body.files, user.nama);
     const ts = nowFormatted();
     const catatanTu = String(body.catatan_tu || '').trim();
+    const manualNomor = String(body.nomor_pengajuan || '').trim();
 
     if (pengajuanId) {
       const existing = db.pengajuan.find((p) => p.pengajuan_id === pengajuanId);
       if (!existing) throw new Error('Data pengajuan revisi tidak ditemukan.');
+      if (manualNomor && manualNomor.toLowerCase() !== existing.nomor_pengajuan.trim().toLowerCase()) {
+        const duplicate = db.pengajuan.find(
+          (p) =>
+            p.pengajuan_id !== existing.pengajuan_id &&
+            p.nomor_pengajuan.trim().toLowerCase() === manualNomor.toLowerCase()
+        );
+        if (duplicate) {
+          throw new Error(`Nomor pengajuan "${manualNomor}" sudah digunakan.`);
+        }
+        existing.nomor_pengajuan = manualNomor;
+      }
       existing.rapbs_id = rapbs.rapbs_id;
       existing.kode_anggaran = rapbs.kode_anggaran;
       existing.nama_pos_anggaran = rapbs.nama_pos_anggaran;
@@ -1864,7 +1924,7 @@ export async function staticGasApiRequest<T>(
       existing.nominal_pengajuan = total;
       existing.status_pengajuan = targetStatus;
       if (catatanTu) existing.catatan_tu = appendNoteHistory(existing.catatan_tu, ts, `Revisi TU · ${user.nama}`, catatanTu);
-      if (uploaded.length > 0) existing.lampiran = [...existing.lampiran, ...uploaded].slice(0, 5);
+      if (uploaded.length > 0) existing.lampiran = mergeLampiran(existing.lampiran, uploaded);
       db.approval_logs.push({
         log_id: genId('LOG'),
         pengajuan_id: existing.pengajuan_id,
@@ -1887,9 +1947,18 @@ export async function staticGasApiRequest<T>(
 
     const usulan = db.usulan.find((u) => u.usulan_id === usulanId);
     if (!usulan) throw new Error('Usulan program tidak ditemukan.');
+    if (!manualNomor) {
+      throw new Error('Nomor pengajuan wajib diisi secara manual.');
+    }
+    const duplicate = db.pengajuan.find(
+      (p) => p.nomor_pengajuan.trim().toLowerCase() === manualNomor.toLowerCase()
+    );
+    if (duplicate) {
+      throw new Error(`Nomor pengajuan "${manualNomor}" sudah digunakan. Silakan gunakan nomor lain.`);
+    }
     const item: PengajuanItem = {
       pengajuan_id: genId('PGJ'),
-      nomor_pengajuan: generateNomorPengajuan(db, usulan.unit),
+      nomor_pengajuan: manualNomor,
       usulan_id: usulan.usulan_id,
       tanggal_pengajuan: ts,
       unit: usulan.unit,
@@ -2064,7 +2133,7 @@ export async function staticGasApiRequest<T>(
     const catatan = String(body.catatan_tu || body.catatan_tu_yayasan || '').trim();
     const rawFiles = Array.isArray(body.files) ? (body.files as Array<{ name: string; base64: string }>) : [];
     const uploaded = await uploadAttachmentsViaGas(db, rawFiles, user.nama);
-    if (uploaded.length > 0) item.lampiran = [...item.lampiran, ...uploaded].slice(0, 5);
+    if (uploaded.length > 0) item.lampiran = mergeLampiran(item.lampiran, uploaded);
     if (Array.isArray(body.drive_links)) {
       const normalized = normalizeDriveLinks(body.drive_links);
       if (normalized.length > 0) item.drive_links = normalized;
@@ -2102,12 +2171,18 @@ export async function staticGasApiRequest<T>(
         const ccList = parseEmailList(rawCc);
         item.email_yayasan_to = toList.join(', ');
         item.email_yayasan_cc = ccList.join(', ');
+        const localOnlyRawFiles = rawFiles.filter((rf) => {
+          const matchedUploaded = uploaded.find(
+            (u) => u.nama_file === rf.name && u.stored_name.startsWith('drive:')
+          );
+          return !matchedUploaded;
+        });
         emailRes = await sendYayasanEmail(db, item, {
           to: toList,
           cc: ccList,
           driveLinks: item.drive_links || [],
           catatanPengantar: catatan,
-          localFiles: uploaded.every((u) => !u.stored_name.startsWith('drive:')) ? rawFiles : [],
+          localFiles: localOnlyRawFiles,
         });
         if (emailRes.sent) {
           item.email_yayasan_status = 'TERKIRIM';
@@ -2126,12 +2201,16 @@ export async function staticGasApiRequest<T>(
     }
     saveDb(db);
     await pushToGas(db);
+    const failedAttNote =
+      emailRes?.sent && emailRes.failedDriveFiles.length > 0
+        ? ` (Peringatan: ${emailRes.failedDriveFiles.length} lampiran gagal dibaca: ${emailRes.failedDriveFiles.join(', ')})`
+        : '';
     return {
       success: true,
       emailSent: emailRes ? emailRes.sent : undefined,
       message: emailRes
         ? emailRes.sent
-          ? `Pengajuan ${item.nomor_pengajuan} dikirim ke akun Yayasan & email ${item.email_yayasan_to}.`
+          ? `Pengajuan ${item.nomor_pengajuan} dikirim ke akun Yayasan & email ${item.email_yayasan_to}${failedAttNote}.`
           : `Masuk ke akun Yayasan, tetapi email gagal: ${emailRes.error}`
         : `Pengajuan ${item.nomor_pengajuan} berhasil diteruskan ke ${targetLabel}.`,
       data: item,
@@ -2177,7 +2256,12 @@ export async function staticGasApiRequest<T>(
   if (path === '/api/pengajuan/sync-email-replies' && method === 'POST') {
     const gasUrl = getConfiguredGasUrl() || db.settings.gas_webapp_url;
     if (!gasUrl) throw new Error('URL Web App GAS belum diatur.');
-    const candidates = db.pengajuan.filter((p) => Boolean(p.gmail_thread_id) || p.email_yayasan_status === 'TERKIRIM');
+    const candidates = db.pengajuan.filter(
+      (p) =>
+        Boolean(p.gmail_thread_id) ||
+        p.email_yayasan_status === 'TERKIRIM' ||
+        p.status_pengajuan === 'Menunggu Review Yayasan'
+    );
     if (candidates.length === 0) {
       return { success: true, checkedCount: 0, newRepliesCount: 0, message: 'Belum ada email Yayasan yang perlu diperiksa.' } as T;
     }
@@ -2416,17 +2500,77 @@ export async function staticGasApiRequest<T>(
     return { success: true, message: `Berhasil mengimpor ${count} baris rujukan USULAN_GURU.` } as T;
   }
   const tinjauMatch = path.match(/^\/api\/rujukan\/([^/]+)\/tinjau$/);
-  if (tinjauMatch && method === 'POST') {
-    const ref = db.external_referrals.find((r) => r.rujukan_id === decodeURIComponent(tinjauMatch[1]));
-    if (!ref) throw new Error('Data rujukan tidak ditemukan.');
-    const status = String(body.status || body.keputusan || 'Proses').trim();
-    ref.status_asal = status;
-    ref.tanggapan_manajemen = String(body.tanggapan || '').trim();
+  if (tinjauMatch && (method === 'PUT' || method === 'POST')) {
+    const rujukanId = decodeURIComponent(tinjauMatch[1]);
+    const statusRaw = String(body.status || body.keputusan || '').trim();
+    const allowedStatuses = ['Proses', 'Diterima', 'Ditolak', 'Pending'];
+    if (!allowedStatuses.includes(statusRaw)) {
+      throw new Error('Status tinjauan harus salah satu dari: Proses, Diterima, Ditolak, atau Pending.');
+    }
+    const tanggapan = String(body.tanggapan || '').trim();
+    if ((statusRaw === 'Ditolak' || statusRaw === 'Pending') && !tanggapan) {
+      throw new Error(`Tanggapan wajib diisi saat memilih status ${statusRaw}.`);
+    }
+
+    const ref = db.external_referrals.find((r) => r.rujukan_id === rujukanId);
+    if (!ref) throw new Error('Data rujukan usulan guru tidak ditemukan.');
+
+    const defaultTanggapan =
+      statusRaw === 'Proses'
+        ? 'Dalam tinjauan manajemen'
+        : statusRaw === 'Diterima'
+        ? 'Usulan diterima dan dilanjutkan ke pengajuan program baru'
+        : '';
+    const finalTanggapan = tanggapan || defaultTanggapan;
+    const reviewedAt = nowFormatted();
+    const targetSig = `${ref.pengusul}|${ref.tanggal}|${ref.deskripsi.slice(0, 50)}`;
+
+    ref.status_asal = statusRaw;
+    ref.tanggapan_manajemen = finalTanggapan;
     ref.ditinjau_oleh = user.nama;
-    ref.ditinjau_at = nowFormatted();
+    ref.ditinjau_at = reviewedAt;
+
+    // Pull latest USULAN_GURU rows first so we never drop newly submitted teacher aspirations
+    const gasUrl = getConfiguredGasUrl() || db.settings.gas_webapp_url;
+    if (gasUrl) {
+      try {
+        const json = (await gasGetJson(gasUrl, { sheet: 'USULAN_GURU' })) as {
+          success?: boolean;
+          rows?: unknown[];
+        };
+        if (json.success && Array.isArray(json.rows) && json.rows.length > 0) {
+          parseUsulanGuruRows(json.rows, db);
+          const reMatched = db.external_referrals.find(
+            (r) =>
+              r.rujukan_id === rujukanId ||
+              `${r.pengusul}|${r.tanggal}|${r.deskripsi.slice(0, 50)}` === targetSig
+          );
+          if (reMatched) {
+            reMatched.status_asal = statusRaw;
+            reMatched.tanggapan_manajemen = finalTanggapan;
+            reMatched.ditinjau_oleh = user.nama;
+            reMatched.ditinjau_at = reviewedAt;
+          }
+        }
+      } catch {
+        // continue with local state if fresh fetch fails
+      }
+    }
+
+    const updatedTarget =
+      db.external_referrals.find(
+        (r) =>
+          r.rujukan_id === rujukanId ||
+          `${r.pengusul}|${r.tanggal}|${r.deskripsi.slice(0, 50)}` === targetSig
+      ) || ref;
+
     saveDb(db);
     await pushUsulanGuruToGas(db);
-    return { success: true, message: `Status rujukan diperbarui menjadi "${status}" & dikirim ke sheet USULAN_GURU.`, data: ref } as T;
+    return {
+      success: true,
+      message: `Status rujukan diperbarui menjadi "${statusRaw}" & dikirim ke sheet USULAN_GURU.`,
+      data: updatedTarget,
+    } as T;
   }
 
   // --- SHEETS SYNC ---

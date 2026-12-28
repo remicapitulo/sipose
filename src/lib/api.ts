@@ -1,3 +1,4 @@
+import type { PengajuanItem } from '../types/sipose';
 import {
   downloadFileViaGas,
   hasDirectGasConfig,
@@ -172,6 +173,150 @@ export function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export interface YayasanDurationInfo {
+  diffDays: number;
+  label: string;
+  sublabel: string;
+  toneClass: string;
+  badgeClass: string;
+  dotClass: string;
+  tooltip: string;
+  startTsMs: number;
+  isFromYayasan: boolean;
+}
+
+const MS_PER_DAY = 1000 * 60 * 60 * 24;
+
+const TERMINAL_PENGAJUAN_STATUSES = new Set([
+  'Disetujui Yayasan',
+  'Ditolak Yayasan',
+  'Ditolak Kepala Sekolah',
+  'Ditolak Kurikulum',
+  'Ditolak Kesiswaan',
+]);
+
+export function parseValidSiposeDate(raw: string | undefined | null): ParsedSiposeDate | null {
+  const parsed = parseSiposeDate(raw);
+  if (!parsed || parsed.year < 2020 || parsed.year > 2100) return null;
+  return parsed;
+}
+
+export function isPengajuanSelesai(item: PengajuanItem): boolean {
+  if (TERMINAL_PENGAJUAN_STATUSES.has(item.status_pengajuan)) return true;
+  if (item.status_yayasan === 'SETUJU' || item.status_yayasan === 'TOLAK') return true;
+  return false;
+}
+
+export function getYayasanDuration(
+  item: PengajuanItem,
+  options: { fallbackToPengajuanDate?: boolean } = {}
+): YayasanDurationInfo | null {
+  const { fallbackToPengajuanDate = false } = options;
+  const yayasanStartRaw = item.tanggal_kirim_yayasan || item.email_yayasan_sent_at;
+  const yayasanStart = parseValidSiposeDate(yayasanStartRaw);
+  const startRaw = yayasanStart
+    ? yayasanStartRaw
+    : fallbackToPengajuanDate
+    ? item.tanggal_pengajuan
+    : '';
+  const start = yayasanStart || (fallbackToPengajuanDate ? parseValidSiposeDate(item.tanggal_pengajuan) : null);
+  if (!start) return null;
+
+  const isDecided =
+    item.status_pengajuan === 'Disetujui Yayasan' ||
+    item.status_pengajuan === 'Ditolak Yayasan' ||
+    item.status_yayasan === 'SETUJU' ||
+    item.status_yayasan === 'TOLAK';
+
+  const endParsed = isDecided ? parseValidSiposeDate(item.tanggal_keputusan_yayasan) : null;
+  const startDayMs = new Date(start.year, start.month - 1, start.day).getTime();
+  const now = new Date();
+  const endDayMs = endParsed
+    ? new Date(endParsed.year, endParsed.month - 1, endParsed.day).getTime()
+    : new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+
+  const diffDays = Math.max(0, Math.floor((endDayMs - startDayMs) / MS_PER_DAY));
+  const label = diffDays === 0 ? 'Hari ini' : `${diffDays} hari`;
+
+  if (endParsed) {
+    return {
+      diffDays,
+      label,
+      sublabel: 'Selesai',
+      toneClass: 'text-slate-700',
+      badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
+      dotClass: 'bg-slate-400',
+      tooltip: `Dikirim ${formatDisplayDate(startRaw, { includeTime: false })} · Diputuskan ${formatDisplayDate(item.tanggal_keputusan_yayasan, { includeTime: false })}`,
+      startTsMs: start.tsMs,
+      isFromYayasan: Boolean(yayasanStart),
+    };
+  }
+
+  const toneClass =
+    diffDays > 7 ? 'text-rose-700' : diffDays >= 4 ? 'text-amber-700' : 'text-emerald-700';
+  const badgeClass =
+    diffDays > 7
+      ? 'bg-rose-50 text-rose-700 border-rose-200'
+      : diffDays >= 4
+      ? 'bg-amber-50 text-amber-800 border-amber-200'
+      : 'bg-emerald-50 text-emerald-700 border-emerald-200';
+  const dotClass =
+    diffDays > 7 ? 'bg-rose-500' : diffDays >= 4 ? 'bg-amber-500' : 'bg-emerald-500';
+  const dateLabel = formatDisplayDate(startRaw, { includeTime: false });
+
+  return {
+    diffDays,
+    label,
+    sublabel: yayasanStart ? `Kirim Yayasan · ${dateLabel}` : `Diajukan · ${dateLabel}`,
+    toneClass,
+    badgeClass,
+    dotClass,
+    tooltip: yayasanStart
+      ? `Berjalan sejak dikirim ke Yayasan (${dateLabel})`
+      : `Berjalan sejak diajukan (${dateLabel})`,
+    startTsMs: start.tsMs,
+    isFromYayasan: Boolean(yayasanStart),
+  };
+}
+
+export interface ParsedEmailReply {
+  timestamp: string;
+  sender: string;
+  body: string;
+}
+
+export function extractEmailReplies(rawCatatan: string | undefined | null): ParsedEmailReply[] {
+  const text = String(rawCatatan || '').trim();
+  if (!text) return [];
+  const results: ParsedEmailReply[] = [];
+  const regex =
+    /\[([^\]]+)\]\s*Balasan Email\s*[·-]\s*([^:\n]+):\s*\n([\s\S]*?)(?=\n{2,}\[[^\]]+\]|$)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    results.push({
+      timestamp: match[1].trim(),
+      sender: match[2].trim(),
+      body: match[3].trim(),
+    });
+  }
+  return results;
+}
+
+export function getGmailThreadUrl(
+  threadId?: string | null,
+  nomorPengajuan?: string | null
+): string | null {
+  const tid = String(threadId || '').trim();
+  if (tid) {
+    return `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(tid)}`;
+  }
+  const kode = String(nomorPengajuan || '').trim();
+  if (kode) {
+    return `https://mail.google.com/mail/u/0/#search/${encodeURIComponent(kode)}`;
+  }
+  return null;
 }
 
 export async function apiRequest<T>(

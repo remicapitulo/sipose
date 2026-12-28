@@ -10,6 +10,7 @@ import {
   User,
   Wallet,
 } from 'lucide-react';
+import { AppFooter } from './AppFooter';
 import { apiRequest } from '../lib/api';
 import type { UserPublic } from '../types/sipose';
 
@@ -99,7 +100,7 @@ export function LoginView({
   }
 
   return (
-    <div className="min-h-screen bg-[#F3F7FD] bg-[radial-gradient(ellipse_at_top,_rgba(37,99,235,0.10),transparent_60%)] flex items-center justify-center p-4 lg:p-8">
+    <div className="min-h-screen bg-[#F3F7FD] bg-[radial-gradient(ellipse_at_top,_rgba(37,99,235,0.10),transparent_60%)] flex flex-col items-center justify-center p-4 lg:p-8">
       <div className="w-full max-w-6xl bg-white border border-slate-200/80 rounded-3xl shadow-[0_24px_60px_-15px_rgba(15,23,42,0.14)] overflow-hidden grid grid-cols-1 lg:grid-cols-12 items-stretch">
         {/* Left Dark Executive Editorial Panel */}
         <div className="lg:col-span-7 relative bg-gradient-to-br from-[#071124] via-[#0B1C3D] to-[#112A5A] text-slate-200 p-8 lg:p-12 flex flex-col justify-between overflow-hidden">
@@ -290,6 +291,7 @@ export function LoginView({
           )}
         </div>
       </div>
+      <AppFooter namaSekolah={namaSekolah} compact />
     </div>
   );
 }

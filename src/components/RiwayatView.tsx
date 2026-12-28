@@ -1,6 +1,14 @@
 import { useMemo, useState } from 'react';
-import { Download, ExternalLink, Eye, History, Mail, Search } from 'lucide-react';
-import { downloadProtectedFile, formatDisplayDate, formatRupiah } from '../lib/api';
+import { ArrowUpDown, Download, ExternalLink, Eye, History, Mail, Search } from 'lucide-react';
+import {
+  downloadProtectedFile,
+  formatDisplayDate,
+  formatRupiah,
+  getGmailThreadUrl,
+  getYayasanDuration,
+  isPengajuanSelesai,
+  parseValidSiposeDate,
+} from '../lib/api';
 import type { PengajuanItem } from '../types/sipose';
 import { Modal } from './Modal';
 import { NoteHistoryPanel } from './NoteHistoryPanel';
@@ -13,15 +21,27 @@ interface RiwayatViewProps {
   onNotify: (type: 'success' | 'error', text: string) => void;
 }
 
+type SortOption =
+  | 'terbaru'
+  | 'lama_terlama'
+  | 'lama_tercepat'
+  | 'pengajuan_terlama';
+
 export function RiwayatView({ token, pengajuanList, onNotify }: RiwayatViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('Semua');
+  const [sortBy, setSortBy] = useState<SortOption>('terbaru');
   const [detail, setDetail] = useState<PengajuanItem | null>(null);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return pengajuanList.filter((item) => {
-      if (statusFilter !== 'Semua' && !item.status_pengajuan.toLowerCase().includes(statusFilter.toLowerCase())) {
+    const list = pengajuanList.filter((item) => {
+      if (statusFilter === 'Belum Diputuskan') {
+        if (isPengajuanSelesai(item)) return false;
+      } else if (
+        statusFilter !== 'Semua' &&
+        !item.status_pengajuan.toLowerCase().includes(statusFilter.toLowerCase())
+      ) {
         return false;
       }
       if (!q) return true;
@@ -31,7 +51,40 @@ export function RiwayatView({ token, pengajuanList, onNotify }: RiwayatViewProps
         item.unit.toLowerCase().includes(q)
       );
     });
-  }, [pengajuanList, search, statusFilter]);
+
+    if (sortBy === 'terbaru') {
+      return list;
+    }
+
+    return [...list].sort((a, b) => {
+      if (sortBy === 'lama_terlama' || sortBy === 'lama_tercepat') {
+        const aOpen = !isPengajuanSelesai(a);
+        const bOpen = !isPengajuanSelesai(b);
+        if (aOpen !== bOpen) return aOpen ? -1 : 1;
+
+        const aDur = getYayasanDuration(a, { fallbackToPengajuanDate: aOpen });
+        const bDur = getYayasanDuration(b, { fallbackToPengajuanDate: bOpen });
+        if (!aDur && !bDur) return 0;
+        if (!aDur) return 1;
+        if (!bDur) return -1;
+
+        if (sortBy === 'lama_terlama') {
+          if (bDur.diffDays !== aDur.diffDays) return bDur.diffDays - aDur.diffDays;
+          return aDur.startTsMs - bDur.startTsMs;
+        }
+        if (aDur.diffDays !== bDur.diffDays) return aDur.diffDays - bDur.diffDays;
+        return bDur.startTsMs - aDur.startTsMs;
+      }
+
+      const aTs = parseValidSiposeDate(a.tanggal_pengajuan)?.tsMs ?? Number.MAX_SAFE_INTEGER;
+      const bTs = parseValidSiposeDate(b.tanggal_pengajuan)?.tsMs ?? Number.MAX_SAFE_INTEGER;
+      return aTs - bTs;
+    });
+  }, [pengajuanList, search, statusFilter, sortBy]);
+
+  function toggleLamaSort() {
+    setSortBy((prev) => (prev === 'lama_terlama' ? 'lama_tercepat' : 'lama_terlama'));
+  }
 
   function openDetail(item: PengajuanItem) {
     setDetail(item);
@@ -60,21 +113,46 @@ export function RiwayatView({ token, pengajuanList, onNotify }: RiwayatViewProps
         }
       />
 
-      {/* Filter Bar */}
-      <div className="bg-white border border-slate-200/80 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.04),0_6px_20px_-10px_rgba(15,23,42,0.05)] p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-md">
-          <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Cari nomor pengajuan, program, atau unit..."
-            className="w-full rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 py-2 text-sm focus:bg-white focus:border-teal-600 focus:outline-none"
-          />
+      {/* Filter & Sort Bar */}
+      <div className="bg-white border border-slate-200/80 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.04),0_6px_20px_-10px_rgba(15,23,42,0.05)] p-4 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="relative flex-1 max-w-md">
+            <Search className="h-4 w-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cari nomor pengajuan, program, atau unit..."
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 py-2 text-sm focus:bg-white focus:border-teal-600 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <ArrowUpDown className="h-4 w-4 text-slate-400 shrink-0" />
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as SortOption)}
+              aria-label="Urutkan pengajuan"
+              className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 focus:bg-white focus:border-teal-600 focus:outline-none"
+            >
+              <option value="terbaru">Urutkan: Default (Terbaru)</option>
+              <option value="lama_terlama">Lama Proses: Terlama (Prioritas)</option>
+              <option value="lama_tercepat">Lama Proses: Tercepat</option>
+              <option value="pengajuan_terlama">Tanggal Pengajuan: Terlama</option>
+            </select>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl">
-          {['Semua', 'Menunggu', 'Pending', 'Disetujui', 'Revisi', 'Ditolak'].map((tab) => (
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-xl w-fit max-w-full">
+          {[
+            'Semua',
+            'Belum Diputuskan',
+            'Menunggu',
+            'Pending',
+            'Disetujui',
+            'Revisi',
+            'Ditolak',
+          ].map((tab) => (
             <button
               key={tab}
               type="button"
@@ -102,7 +180,20 @@ export function RiwayatView({ token, pengajuanList, onNotify }: RiwayatViewProps
                 <th className="py-3 px-4">Nama Program</th>
                 <th className="py-3 px-4 text-right">Nominal</th>
                 <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4">Catatan Evaluasi</th>
+                <th className="py-3 px-4 whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={toggleLamaSort}
+                    className={`inline-flex items-center gap-1 hover:text-slate-900 transition-colors ${
+                      sortBy === 'lama_terlama' || sortBy === 'lama_tercepat'
+                        ? 'text-teal-700 font-bold'
+                        : ''
+                    }`}
+                  >
+                    <span>Lama Proses</span>
+                    <ArrowUpDown className="h-3 w-3" />
+                  </button>
+                </th>
                 <th className="py-3 px-4 text-right">Aksi</th>
               </tr>
             </thead>
@@ -115,9 +206,7 @@ export function RiwayatView({ token, pengajuanList, onNotify }: RiwayatViewProps
                 </tr>
               ) : (
                 filtered.map((item) => {
-                  const notes: string[] = [];
-                  if (item.catatan_kepsek) notes.push(`Kepsek: ${item.catatan_kepsek}`);
-                  if (item.catatan_yayasan) notes.push(`Yayasan: ${item.catatan_yayasan}`);
+                  const duration = getYayasanDuration(item);
                   return (
                     <tr key={item.pengajuan_id} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-3 px-4 whitespace-nowrap">
@@ -136,8 +225,19 @@ export function RiwayatView({ token, pengajuanList, onNotify }: RiwayatViewProps
                       <td className="py-3 px-4">
                         <StatusTag status={item.status_pengajuan} />
                       </td>
-                      <td className="py-3 px-4 text-xs text-slate-600 max-w-xs truncate">
-                        {notes.length > 0 ? notes.join(' · ') : '-'}
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        {duration ? (
+                          <div title={duration.tooltip}>
+                            <div className={`font-mono tabular-nums text-xs font-semibold ${duration.toneClass}`}>
+                              {duration.label}
+                            </div>
+                            <div className="text-[11px] text-slate-400 mt-0.5">
+                              {duration.sublabel}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-slate-400">-</span>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-right">
                         <button
@@ -176,6 +276,16 @@ export function RiwayatView({ token, pengajuanList, onNotify }: RiwayatViewProps
                   Unit {detail.unit} · Diajukan {formatDisplayDate(detail.tanggal_pengajuan)} · Pos{' '}
                   <span className="font-mono font-semibold">{detail.kode_anggaran}</span>
                 </div>
+                {(() => {
+                  const d = getYayasanDuration(detail);
+                  if (!d) return null;
+                  return (
+                    <div className={`text-xs mt-1 font-medium ${d.toneClass}`}>
+                      Lama Proses Yayasan: <span className="font-mono font-semibold">{d.label}</span>{' '}
+                      <span className="text-slate-400 font-normal">({d.sublabel})</span>
+                    </div>
+                  );
+                })()}
               </div>
               <div className="flex flex-col items-end gap-2">
                 <StatusTag status={detail.status_pengajuan} />
@@ -259,6 +369,26 @@ export function RiwayatView({ token, pengajuanList, onNotify }: RiwayatViewProps
                     {detail.email_yayasan_cc ? ` (CC: ${detail.email_yayasan_cc})` : ''}
                   </div>
                 )}
+                {(detail.gmail_thread_id || detail.email_yayasan_status === 'TERKIRIM') &&
+                  (() => {
+                    const gmailUrl = getGmailThreadUrl(
+                      detail.gmail_thread_id,
+                      detail.nomor_pengajuan
+                    );
+                    return gmailUrl ? (
+                      <div className="pt-1">
+                        <a
+                          href={gmailUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          <span>Buka Percakapan Email di Gmail</span>
+                        </a>
+                      </div>
+                    ) : null;
+                  })()}
                 {(detail.copied_drive_files?.length || 0) > 0 && (
                   <div className="pt-1 flex flex-wrap gap-1.5">
                     {detail.copied_drive_files!.map((cf) => (

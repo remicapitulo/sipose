@@ -1470,10 +1470,24 @@ async function sendYayasanEmailViaGas(
 
   // Read locally stored uploaded files as base64 (limit ~12MB total raw to respect Gmail attachment ceiling)
   const localFiles: Array<{ name: string; mime_type: string; base64: string }> = [];
+  const attachmentDriveFiles: Array<{ name: string; file_id: string; mime_type?: string }> = [];
+  const seenDriveIds = new Set<string>();
   let totalRawBytes = 0;
   const maxTotalRawBytes = 12 * 1024 * 1024;
   for (const f of item.lampiran || []) {
     if (!f.stored_name) continue;
+    if (f.stored_name.startsWith('drive:')) {
+      const fid = f.stored_name.slice(6).trim();
+      if (fid && !seenDriveIds.has(fid)) {
+        seenDriveIds.add(fid);
+        attachmentDriveFiles.push({
+          name: f.nama_file || 'lampiran',
+          file_id: fid,
+          mime_type: f.mime_type || 'application/octet-stream',
+        });
+      }
+      continue;
+    }
     const safeName = path.basename(f.stored_name);
     const fullPath = path.resolve(UPLOADS_DIR, safeName);
     if (!fullPath.startsWith(UPLOADS_DIR) || !fs.existsSync(fullPath)) continue;
@@ -1527,8 +1541,12 @@ async function sendYayasanEmailViaGas(
           cc: (options.cc || []).join(', '),
           subject,
           drive_folder_id: driveFolderId,
-          drive_links: options.driveLinks || item.drive_links || [],
+          attachment_drive_files: attachmentDriveFiles,
+          drive_links: (options.driveLinks || item.drive_links || []).filter(
+            (d) => d.file_id && !seenDriveIds.has(d.file_id)
+          ),
           local_files: localFiles,
+          attach_files_only: true,
         },
       }),
       redirect: 'follow',
@@ -2362,6 +2380,34 @@ async function startServer(): Promise<void> {
 
       const prevStatus = existing.status_pengajuan;
       const newCatatanTu = typeof body.catatan_tu === 'string' ? body.catatan_tu.trim() : '';
+      const manualNomorRev =
+        typeof body.nomor_pengajuan === 'string' ? body.nomor_pengajuan.trim() : '';
+      if (
+        manualNomorRev &&
+        manualNomorRev.toLowerCase() !== existing.nomor_pengajuan.trim().toLowerCase()
+      ) {
+        const duplicateRev = db.pengajuan.find(
+          (p) =>
+            p.pengajuan_id !== existing.pengajuan_id &&
+            p.nomor_pengajuan.trim().toLowerCase() === manualNomorRev.toLowerCase()
+        );
+        if (duplicateRev) {
+          if (!existing.status_pengajuan.includes('Ditolak')) {
+            adjustRapbsUsage(
+              db,
+              existing.rapbs_id,
+              existing.nominal_riil_bos,
+              existing.nominal_riil_kas
+            );
+          }
+          res.status(400).json({
+            success: false,
+            message: `Nomor pengajuan "${manualNomorRev}" sudah digunakan.`,
+          });
+          return;
+        }
+        existing.nomor_pengajuan = manualNomorRev;
+      }
       const targetReview = resolveTujuanReviewStatus(body.tujuan_review);
       existing.sumber_dana = jenisSumberDana;
       existing.rapbs_id = rapbs.rapbs_id;
@@ -2383,7 +2429,14 @@ async function startServer(): Promise<void> {
       }
       existing.status_yayasan = 'PENDING';
       if (uploadedLampiran.length > 0) {
-        existing.lampiran = [...existing.lampiran, ...uploadedLampiran].slice(0, 5);
+        const seen = new Set(existing.lampiran.map((f) => f.dokumen_id || `${f.stored_name}:${f.nama_file}`));
+        for (const f of uploadedLampiran) {
+          const key = f.dokumen_id || `${f.stored_name}:${f.nama_file}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            existing.lampiran.push(f);
+          }
+        }
       }
 
       adjustRapbsUsage(db, rapbs.rapbs_id, nominalBos, nominalKas);
@@ -2434,7 +2487,25 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const nomorPengajuan = generateNomorPengajuan(db, usulan.unit);
+    const nomorPengajuan =
+      typeof body.nomor_pengajuan === 'string' ? body.nomor_pengajuan.trim() : '';
+    if (!nomorPengajuan) {
+      res.status(400).json({
+        success: false,
+        message: 'Nomor pengajuan wajib diisi secara manual.',
+      });
+      return;
+    }
+    const duplicate = db.pengajuan.find(
+      (p) => p.nomor_pengajuan.trim().toLowerCase() === nomorPengajuan.toLowerCase()
+    );
+    if (duplicate) {
+      res.status(400).json({
+        success: false,
+        message: `Nomor pengajuan "${nomorPengajuan}" sudah digunakan. Silakan gunakan nomor lain.`,
+      });
+      return;
+    }
     const pengajuanId = `PGJ-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
     const rawCatatanAwal = typeof body.catatan_tu === 'string' ? body.catatan_tu.trim() : '';
@@ -2832,7 +2903,14 @@ async function startServer(): Promise<void> {
       );
     }
     if (uploadedLampiran.length > 0) {
-      item.lampiran = [...item.lampiran, ...uploadedLampiran].slice(0, 5);
+      const seen = new Set(item.lampiran.map((f) => f.dokumen_id || `${f.stored_name}:${f.nama_file}`));
+      for (const f of uploadedLampiran) {
+        const key = f.dokumen_id || `${f.stored_name}:${f.nama_file}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          item.lampiran.push(f);
+        }
+      }
     }
 
     if (Array.isArray(body.drive_links)) {
@@ -3017,7 +3095,14 @@ async function startServer(): Promise<void> {
       );
     }
     if (uploadedLampiran.length > 0) {
-      item.lampiran = [...item.lampiran, ...uploadedLampiran].slice(0, 5);
+      const seen = new Set(item.lampiran.map((f) => f.dokumen_id || `${f.stored_name}:${f.nama_file}`));
+      for (const f of uploadedLampiran) {
+        const key = f.dokumen_id || `${f.stored_name}:${f.nama_file}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          item.lampiran.push(f);
+        }
+      }
     }
     if (Array.isArray(body.drive_links)) {
       const normalizedLinks = normalizeDriveLinksInput(body.drive_links);

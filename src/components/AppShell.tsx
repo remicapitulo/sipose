@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import type { UserPublic, ViewKey } from '../types/sipose';
+import { AppFooter } from './AppFooter';
 
 interface NavItemConfig {
   key: ViewKey;
@@ -81,7 +82,7 @@ export function AppShell({
     },
     {
       key: 'pengajuan',
-      label: 'Pengajuan TU',
+      label: 'Pengajuan',
       icon: Paperclip,
       iconColor: 'text-emerald-400',
       visibleFor: (u) => u.role === 'Super Admin' || u.role === 'TU',
@@ -398,6 +399,7 @@ export function AppShell({
         >
           {children}
         </main>
+        <AppFooter namaSekolah={namaSekolah} />
       </div>
     </div>
   );
