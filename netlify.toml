@@ -2,6 +2,11 @@
   command = "npm run build"
   publish = "dist"
 
+[build.environment]
+  # Prevent false-positive secret scan matches on common short values like "test" or "4000".
+  # Real secrets (TIDB_PASSWORD, TIDB_USER, SESSION_SECRET) remain fully scanned.
+  SECRETS_SCAN_OMIT_KEYS = "TIDB_DATABASE,TIDB_PORT"
+
 [functions]
   directory = "netlify/functions"
   node_bundler = "esbuild"

@@ -29,8 +29,16 @@ import {
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const __dirname = (() => {
+  try {
+    if (typeof import.meta !== 'undefined' && typeof import.meta.url === 'string' && import.meta.url) {
+      return path.dirname(fileURLToPath(import.meta.url));
+    }
+  } catch {
+    // Fallback for CommonJS bundles (e.g. Netlify Functions esbuild output)
+  }
+  return process.cwd();
+})();
 
 const IS_SERVERLESS = Boolean(
   process.env.NETLIFY ||

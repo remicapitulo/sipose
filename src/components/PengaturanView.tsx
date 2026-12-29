@@ -619,12 +619,14 @@ export function PengaturanView({
 
   // TiDB Cloud Hybrid Storage status
   const [tidbStatus, setTidbStatus] = useState<TidbStatusInfo | null>(null);
+  const [tidbFetchError, setTidbFetchError] = useState('');
   const [loadingTidb, setLoadingTidb] = useState(false);
   const [migratingTidb, setMigratingTidb] = useState(false);
 
   const loadTidbStatus = useCallback(async () => {
     if (!canManage) return;
     setLoadingTidb(true);
+    setTidbFetchError('');
     try {
       const res = await apiRequest<{ success: boolean; data: TidbStatusInfo }>(
         '/api/tidb/status',
@@ -633,8 +635,11 @@ export function PengaturanView({
       if (res.success) {
         setTidbStatus(res.data);
       }
-    } catch {
-      // ignore if backend endpoint is unavailable (e.g. static host)
+    } catch (err) {
+      setTidbStatus(null);
+      setTidbFetchError(
+        err instanceof Error ? err.message : 'Endpoint backend /api/tidb/status belum merespons.'
+      );
     } finally {
       setLoadingTidb(false);
     }
@@ -1129,6 +1134,10 @@ export function PengaturanView({
                           <>
                             <AlertTriangle className="h-3.5 w-3.5" /> Gagal Terhubung
                           </>
+                        ) : tidbFetchError ? (
+                          <>
+                            <AlertTriangle className="h-3.5 w-3.5" /> Backend Belum Aktif
+                          </>
                         ) : (
                           <>
                             <AlertTriangle className="h-3.5 w-3.5" /> Menunggu Secrets
@@ -1141,7 +1150,9 @@ export function PengaturanView({
                         ? `Database "${tidbStatus.database}" (${tidbStatus.hostMasked}) aktif sebagai penyimpanan utama data inti.`
                         : tidbStatus?.configured
                         ? tidbStatus.lastError || 'Cek kembali host, port, username, dan password TiDB di Secrets server.'
-                        : `Tambahkan env server (${(tidbStatus?.missingEnv || ['TIDB_HOST', 'TIDB_USER', 'TIDB_PASSWORD']).join(', ')}) di Secrets untuk mengaktifkan TiDB Cloud.`}
+                        : tidbFetchError
+                        ? `${tidbFetchError} — Pastikan perubahan terbaru sudah di-push ke GitHub/Netlify dan Environment Variables TIDB_* sudah diisi di dashboard hosting (bukan hanya di AI Studio).`
+                        : `Tambahkan env server (${(tidbStatus?.missingEnv || ['TIDB_HOST', 'TIDB_USER', 'TIDB_PASSWORD']).join(', ')}) di Secrets/Environment Variables server hosting untuk mengaktifkan TiDB Cloud.`}
                     </p>
                   </div>
                 </div>
