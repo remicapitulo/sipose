@@ -1,11 +1,12 @@
 {
-  "projectId": "gen-lang-client-0920314457",
-  "appId": "1:249890762893:web:c7ccde62dc06129bc932c4",
-  "apiKey": "AIzaSyC7OYVhbkszVIKiUD_FkVbNCzKzPOBZmew",
-  "authDomain": "gen-lang-client-0920314457.firebaseapp.com",
-  "storageBucket": "gen-lang-client-0920314457.firebasestorage.app",
-  "messagingSenderId": "249890762893",
+  "projectId": "lithe-lyceum-1tpdm",
+  "appId": "1:543514807736:web:18a76d08952a772327134d",
+  "apiKey": "AIzaSyABZn5EpwNZkWW-AEx_mJFXv3BG11Vt_V4",
+  "authDomain": "lithe-lyceum-1tpdm.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-sipose2-306ce16b-b8b9-4b0e-b2dd-631fe798fa79",
+  "storageBucket": "lithe-lyceum-1tpdm.firebasestorage.app",
+  "messagingSenderId": "543514807736",
   "measurementId": "",
-  "oAuthClientId": "249890762893-2vammj4jpn34mk41jjd6t8u09agvsg8a.apps.googleusercontent.com",
+  "oAuthClientId": "543514807736-dfkpi5qc8lhpt42i3hgckg7gvsmdaife.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

@@ -16,9 +16,11 @@ import {
 } from 'lucide-react';
 import {
   apiRequest,
+  formatCurrencyInput,
   formatDisplayDate,
   formatDisplayDateParts,
   formatRupiah,
+  sanitizeCurrencyDigits,
 } from '../lib/api';
 import { getGoogleAccessToken, googleSignIn } from '../lib/googleAuth';
 import { readExternalReferralSheet } from '../lib/googleSheets';
@@ -252,6 +254,11 @@ export function UsulanView({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    const finalEstimasi = sumberDana === 'SHARING' ? totalSharing : Number(estimasiBiaya) || 0;
+    if (finalEstimasi <= 0) {
+      onNotify('error', 'Estimasi biaya harus lebih dari 0.');
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await apiRequest<{ success: boolean; message: string }>('/api/usulan', {
@@ -876,10 +883,10 @@ export function UsulanView({
                   Estimasi Biaya (Rp)
                 </label>
                 <input
-                  type="number"
-                  min={1}
-                  value={estimasiBiaya}
-                  onChange={(e) => setEstimasiBiaya(e.target.value)}
+                  type="text"
+                  inputMode="numeric"
+                  value={formatCurrencyInput(estimasiBiaya)}
+                  onChange={(e) => setEstimasiBiaya(sanitizeCurrencyDigits(e.target.value))}
                   required
                   placeholder="0"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums focus:border-teal-600 focus:outline-none"
@@ -899,10 +906,11 @@ export function UsulanView({
                       Nominal dari BOS (Rp)
                     </label>
                     <input
-                      type="number"
-                      min={0}
-                      value={nominalBos}
-                      onChange={(e) => setNominalBos(e.target.value)}
+                      type="text"
+                      inputMode="numeric"
+                      value={formatCurrencyInput(nominalBos)}
+                      onChange={(e) => setNominalBos(sanitizeCurrencyDigits(e.target.value))}
+                      placeholder="0"
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono tabular-nums focus:border-teal-600 focus:outline-none"
                     />
                   </div>
@@ -911,10 +919,11 @@ export function UsulanView({
                       Nominal dari Kas (Rp)
                     </label>
                     <input
-                      type="number"
-                      min={0}
-                      value={nominalKas}
-                      onChange={(e) => setNominalKas(e.target.value)}
+                      type="text"
+                      inputMode="numeric"
+                      value={formatCurrencyInput(nominalKas)}
+                      onChange={(e) => setNominalKas(sanitizeCurrencyDigits(e.target.value))}
+                      placeholder="0"
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono tabular-nums focus:border-teal-600 focus:outline-none"
                     />
                   </div>

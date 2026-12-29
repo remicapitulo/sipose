@@ -67,6 +67,28 @@ type ConfirmModalState =
   | { type: 'gas-push' }
   | null;
 
+interface TidbStatusInfo {
+  configured: boolean;
+  connected: boolean;
+  mode: 'tidb' | 'local-json';
+  database: string;
+  hostMasked: string;
+  lastSyncAt: string;
+  lastError: string;
+  missingEnv: string[];
+  tableCounts: {
+    settings: number;
+    connected_databases: number;
+    users: number;
+    rapbs: number;
+    usulan: number;
+    pengajuan: number;
+    approval_logs: number;
+    audit_logs: number;
+  };
+  excludedModules: string[];
+}
+
 const GAS_BRIDGE_SNIPPET = `/**
  * SIPOSE Central Database Bridge (Google Apps Script Web App)
  * Pasang di: DatabaseSipose -> Ekstensi -> Apps Script
@@ -172,7 +194,7 @@ function handleSendYayasanEmail_(p) {
   var to = String(p.to || '').trim();
   if (!to) return jsonOut_({ success: false, message: 'Alamat email tujuan Yayasan kosong.' });
 
-  var subject = String(p.subject || ('[SIPOSE] Pengajuan ' + (p.nomor_pengajuan || ''))).trim();
+  var subject = String(p.subject || ('[' + (p.nomor_pengajuan || '') + '] Pengajuan Anggaran: ' + (p.nama_program || ''))).trim();
   var attachments = [];
   var copiedFiles = [];
   var failedDriveFiles = [];
@@ -199,7 +221,7 @@ function handleSendYayasanEmail_(p) {
       attachments.push(blob);
       attachedFileNames.push(origName);
     } catch (err) {
-      failedDriveFiles.push(fallbackName || fileId);
+      failedDriveFiles.push((fallbackName || fileId) + ' (' + (err && err.message ? err.message : 'akses ditolak') + ')');
     }
   }
 
@@ -231,6 +253,15 @@ function handleSendYayasanEmail_(p) {
       // skip invalid file
     }
   });
+
+  // Prevent sending a misleading email with 0 attachments when requested Drive files failed to load
+  if (failedDriveFiles.length > 0 && attachments.length === 0) {
+    return jsonOut_({
+      success: false,
+      failedDriveFiles: failedDriveFiles,
+      message: 'Gagal melampirkan file dari Google Drive: ' + failedDriveFiles.join('; ') + '. Pastikan file ada di Drive akun script GAS dan izin oauthScopes mencakup "https://www.googleapis.com/auth/drive".'
+    });
+  }
 
   // 4) Build HTML & plain-text email body listing attached FILE names (no Drive links)
   var attachedRowsHtml = attachedFileNames.length > 0
@@ -359,7 +390,7 @@ function handleSyncEmailReplies_(payload) {
         if (i === 0) {
           var fromLower = String(m.getFrom() || '').toLowerCase();
           var subjLower = String(m.getSubject() || '').toLowerCase();
-          if (isOriginalOutboundThread || (myEmail && fromLower.indexOf(myEmail) !== -1 && subjLower.indexOf('[sipose]') !== -1)) {
+          if (isOriginalOutboundThread || (myEmail && fromLower.indexOf(myEmail) !== -1 && (subjLower.indexOf('pengajuan anggaran:') !== -1 || subjLower.indexOf('[sipose]') !== -1))) {
             continue;
           }
         }
@@ -385,18 +416,34 @@ function handleSyncEmailReplies_(payload) {
   });
 }
 
+function getOrCreateUnitFolder_(rootFolder, unitRaw) {
+  var unitName = String(unitRaw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9 _-]/g, '')
+    .replace(/\s+/g, ' ');
+  if (!unitName) return rootFolder;
+  var folders = rootFolder.getFoldersByName(unitName);
+  while (folders.hasNext()) {
+    var existing = folders.next();
+    if (!existing.isTrashed()) return existing;
+  }
+  return rootFolder.createFolder(unitName);
+}
+
 function handleUploadFiles_(payload) {
   var list = Array.isArray(payload.files) ? payload.files.slice(0, 5) : [];
   if (list.length === 0) {
     return jsonOut_({ success: true, files: [] });
   }
-  var destFolder = null;
-  var destFolderId = extractDriveIdGas_(payload.folder_id || '');
+  var rootFolder = null;
+  var destFolderId = extractDriveIdGas_(payload.folder_id || '13_Z4ML_0CQ6DRVkcmRHXf18PpwdqJa_i');
   if (destFolderId) {
-    try { destFolder = DriveApp.getFolderById(destFolderId); } catch (err) { destFolder = null; }
+    try { rootFolder = DriveApp.getFolderById(destFolderId); } catch (err) { rootFolder = null; }
   }
-  if (!destFolder) destFolder = DriveApp.getRootFolder();
+  if (!rootFolder) rootFolder = DriveApp.getRootFolder();
 
+  var destFolder = getOrCreateUnitFolder_(rootFolder, payload.unit || '');
   var uploadedBy = String(payload.uploaded_by || 'Sistem').trim();
   var nowStr = Utilities.formatDate(new Date(), 'Asia/Jakarta', 'dd/MM/yyyy HH:mm');
   var results = [];
@@ -427,7 +474,12 @@ function handleUploadFiles_(payload) {
     }
   });
 
-  return jsonOut_({ success: true, files: results });
+  return jsonOut_({
+    success: true,
+    folder_name: destFolder.getName(),
+    folder_id: destFolder.getId(),
+    files: results
+  });
 }
 
 function handleDownloadFile_(payload) {
@@ -564,6 +616,50 @@ export function PengaturanView({
 
   // GAS Snippet Drawer
   const [showGasCode, setShowGasCode] = useState(false);
+
+  // TiDB Cloud Hybrid Storage status
+  const [tidbStatus, setTidbStatus] = useState<TidbStatusInfo | null>(null);
+  const [loadingTidb, setLoadingTidb] = useState(false);
+  const [migratingTidb, setMigratingTidb] = useState(false);
+
+  const loadTidbStatus = useCallback(async () => {
+    if (!canManage) return;
+    setLoadingTidb(true);
+    try {
+      const res = await apiRequest<{ success: boolean; data: TidbStatusInfo }>(
+        '/api/tidb/status',
+        { token }
+      );
+      if (res.success) {
+        setTidbStatus(res.data);
+      }
+    } catch {
+      // ignore if backend endpoint is unavailable (e.g. static host)
+    } finally {
+      setLoadingTidb(false);
+    }
+  }, [canManage, token]);
+
+  useEffect(() => {
+    void loadTidbStatus();
+  }, [loadTidbStatus]);
+
+  async function handleMigrateTidb() {
+    setMigratingTidb(true);
+    try {
+      const res = await apiRequest<{ success: boolean; message: string; data?: TidbStatusInfo }>(
+        '/api/tidb/migrate',
+        { method: 'POST', token }
+      );
+      if (res.data) setTidbStatus(res.data);
+      onNotify('success', res.message || 'Data inti berhasil disinkronkan ke TiDB Cloud.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Gagal migrasi ke TiDB Cloud.');
+      void loadTidbStatus();
+    } finally {
+      setMigratingTidb(false);
+    }
+  }
 
   useEffect(() => {
     if (!settings) return;
@@ -986,14 +1082,126 @@ export function PengaturanView({
             <Info className="h-5 w-5 text-blue-600 shrink-0 mt-0.5" />
             <div className="text-xs text-slate-700 leading-relaxed space-y-1">
               <div className="font-bold text-slate-900">
-                Database Tunggal Terintegrasi (DatabaseSipose + Sheet USULAN_GURU)
+                Arsitektur Penyimpanan Hybrid (TiDB Cloud + Google Spreadsheet + Google Drive)
               </div>
               <p>
-                SIPOSE menggunakan satu file Google Spreadsheet utama (<span className="font-mono font-semibold">DatabaseSipose</span>) yang berisi <strong>13 sheet inti SIPOSE</strong> serta sheet{' '}
-                <span className="font-mono font-semibold">USULAN_GURU</span> sebagai sumber rujukan aspirasi Portal Guru (dibaca secara <em>read-only</em>, tidak pernah ditimpa saat kirim data).
+                Data inti SIPOSE (user, RAPBS, usulan, pengajuan, log, dan pengaturan) disimpan di{' '}
+                <strong>TiDB Cloud</strong>. Khusus <strong>Rujukan Eksternal</strong> (
+                <span className="font-mono font-semibold">USULAN_GURU</span>) tetap terkoneksi langsung ke Google Spreadsheet agar rumus{' '}
+                <span className="font-mono font-semibold">IMPORTRANGE</span> dengan Portal Guru tetap berjalan. Seluruh <strong>lampiran file</strong> tetap disimpan di Google Drive sehingga database TiDB tetap ringan.
               </p>
             </div>
           </div>
+
+          {/* TiDB Cloud Hybrid Status Card */}
+          {canManage && (
+            <div className="bg-white border border-slate-200/80 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.04),0_6px_20px_-10px_rgba(15,23,42,0.05)] p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div
+                    className={`h-10 w-10 rounded-xl flex items-center justify-center shrink-0 ${
+                      tidbStatus?.connected
+                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : 'bg-amber-50 text-amber-700 border border-amber-200'
+                    }`}
+                  >
+                    <Database className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="text-base font-bold text-slate-900">
+                        Status TiDB Cloud (MySQL Compatible)
+                      </h2>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                          tidbStatus?.connected
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                            : tidbStatus?.configured
+                            ? 'border-rose-200 bg-rose-50 text-rose-700'
+                            : 'border-amber-200 bg-amber-50 text-amber-800'
+                        }`}
+                      >
+                        {tidbStatus?.connected ? (
+                          <>
+                            <CheckCircle2 className="h-3.5 w-3.5" /> Terhubung
+                          </>
+                        ) : tidbStatus?.configured ? (
+                          <>
+                            <AlertTriangle className="h-3.5 w-3.5" /> Gagal Terhubung
+                          </>
+                        ) : (
+                          <>
+                            <AlertTriangle className="h-3.5 w-3.5" /> Menunggu Secrets
+                          </>
+                        )}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      {tidbStatus?.connected
+                        ? `Database "${tidbStatus.database}" (${tidbStatus.hostMasked}) aktif sebagai penyimpanan utama data inti.`
+                        : tidbStatus?.configured
+                        ? tidbStatus.lastError || 'Cek kembali host, port, username, dan password TiDB di Secrets server.'
+                        : `Tambahkan env server (${(tidbStatus?.missingEnv || ['TIDB_HOST', 'TIDB_USER', 'TIDB_PASSWORD']).join(', ')}) di Secrets untuk mengaktifkan TiDB Cloud.`}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void loadTidbStatus()}
+                    disabled={loadingTidb}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loadingTidb ? 'animate-spin' : ''}`} />
+                    Cek Status
+                  </button>
+                  {user.role === 'Super Admin' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleMigrateTidb()}
+                      disabled={migratingTidb || !tidbStatus?.configured}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
+                    >
+                      <CloudUpload className="h-3.5 w-3.5" />
+                      {migratingTidb ? 'Menyinkronkan...' : 'Migrasi / Sync ke TiDB'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {tidbStatus && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-slate-100">
+                  {[
+                    { label: 'User', value: tidbStatus.tableCounts.users },
+                    { label: 'RAPBS', value: tidbStatus.tableCounts.rapbs },
+                    { label: 'Usulan Program', value: tidbStatus.tableCounts.usulan },
+                    { label: 'Pengajuan TU', value: tidbStatus.tableCounts.pengajuan },
+                    { label: 'Log Approval', value: tidbStatus.tableCounts.approval_logs },
+                    { label: 'Log Audit', value: tidbStatus.tableCounts.audit_logs },
+                    { label: 'Rujukan Eksternal', value: 'Spreadsheet' },
+                    { label: 'Lampiran File', value: 'Google Drive' },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="rounded-xl border border-slate-200/70 bg-slate-50/70 px-3 py-2"
+                    >
+                      <div className="text-[11px] font-medium text-slate-500">{item.label}</div>
+                      <div className="text-sm font-bold text-slate-900 mt-0.5 tabular-nums">
+                        {item.value}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {tidbStatus?.lastSyncAt && (
+                <div className="text-[11px] text-slate-500">
+                  Sinkronisasi TiDB terakhir: <span className="font-medium text-slate-700">{formatDisplayDate(tidbStatus.lastSyncAt)}</span>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Connected Database Card */}
           <div className="bg-white border border-slate-200/80 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.04),0_6px_20px_-10px_rgba(15,23,42,0.05)] overflow-hidden">
@@ -1178,7 +1386,7 @@ export function PengaturanView({
                 Jika hanya mengandalkan tombol <em>Sign in with Google</em>, akun Google pribadi user non-admin tidak memiliki izin ke file Admin. Dengan memasang URL Web App GAS milik Admin di bawah ini (dan menambahkannya ke Environment Variables Netlify sebagai <span className="font-mono font-semibold">VITE_SIPOSE_GAS_URL</span> agar otomatis aktif untuk semua pengguna tanpa input manual), semua user cukup login memakai username SIPOSE biasa dan perubahan langsung tersinkron ke satu <span className="font-mono">DatabaseSipose</span> yang sama.
               </p>
               <p className="pt-1 text-indigo-900">
-                <strong>Baru — Mode 100% Netlify + Upload/Download Drive &amp; Email Yayasan 2-Arah:</strong> Script GAS kini mendukung unggah/unduh lampiran langsung ke Google Drive (<span className="font-mono">PENGAJUAN_DOKUMEN</span>), pengiriman email otomatis saat TU menaikkan pengajuan ke Yayasan (beserta salinan file Drive), serta penarikan manual balasan email dari Gmail pemilik script GAS. Setelah menempelkan kode terbaru, klik <strong>Deploy &rarr; Manage deployments &rarr; New version</strong> dan setujui izin Gmail/Drive.
+                <strong>Baru — Mode 100% Netlify + Upload/Download Drive &amp; Email Yayasan 2-Arah:</strong> Script GAS kini mendukung unggah/unduh lampiran langsung ke Google Drive (<span className="font-mono">PENGAJUAN_DOKUMEN</span>), pengiriman email otomatis dengan <strong>lampiran file asli</strong> (bukan link Drive), serta penarikan balasan email dari Gmail pemilik script GAS. Pastikan <span className="font-mono">oauthScopes</span> di <span className="font-mono">appsscript.json</span> menyertakan <span className="font-mono">&quot;https://www.googleapis.com/auth/drive&quot;</span> dan <span className="font-mono">&quot;https://mail.google.com/&quot;</span>, lalu lakukan <strong>Deploy &rarr; Manage deployments &rarr; Edit &rarr; New version</strong>.
               </p>
             </div>
 
@@ -1408,9 +1616,12 @@ export function PengaturanView({
                   value={driveCopyFolderId}
                   onChange={(e) => setDriveCopyFolderId(e.target.value)}
                   disabled={!canManage}
-                  placeholder="Kosongkan untuk menyimpan salinan di folder asal / Root Drive"
+                  placeholder="Kosongkan untuk menyimpan di folder utama lampiran per unit"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono focus:border-blue-600 focus:outline-none disabled:bg-slate-100"
                 />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Lampiran pengajuan otomatis disimpan ke subfolder per unit (mis. TK, SD, SMP, SMA, YAYASAN) di dalam folder utama Google Drive.
+                </p>
               </div>
 
               <label className="flex items-start gap-2.5 cursor-pointer select-none">

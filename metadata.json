@@ -1,6 +1,8 @@
 {
-  "name": "SIPOSE — Sistem Pengajuan Online Sekolah",
+  "name": "SIPOSE 2",
   "description": "Platform modern pengajuan program, validasi anggaran RAPBS, dan persetujuan berjenjang sekolah.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

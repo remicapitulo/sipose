@@ -10,7 +10,12 @@ import {
   Trash2,
   Wallet,
 } from 'lucide-react';
-import { apiRequest, formatRupiah } from '../lib/api';
+import {
+  apiRequest,
+  formatCurrencyInput,
+  formatRupiah,
+  sanitizeCurrencyDigits,
+} from '../lib/api';
 import type { RapbsItem, SchoolUnit, UserPublic } from '../types/sipose';
 import { Modal } from './Modal';
 import { PageBanner } from './PageBanner';
@@ -555,10 +560,11 @@ export function RapbsView({ token, user, rapbsList, onRefresh, onNotify }: Rapbs
                 Alokasi Dana BOS (Rp)
               </label>
               <input
-                type="number"
-                min={0}
-                value={alokasiBos}
-                onChange={(e) => setAlokasiBos(e.target.value)}
+                type="text"
+                inputMode="numeric"
+                value={formatCurrencyInput(alokasiBos)}
+                onChange={(e) => setAlokasiBos(sanitizeCurrencyDigits(e.target.value))}
+                placeholder="0"
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums focus:border-teal-600 focus:outline-none"
               />
             </div>
@@ -567,10 +573,11 @@ export function RapbsView({ token, user, rapbsList, onRefresh, onNotify }: Rapbs
                 Alokasi Kas Sekolah (Rp)
               </label>
               <input
-                type="number"
-                min={0}
-                value={alokasiKas}
-                onChange={(e) => setAlokasiKas(e.target.value)}
+                type="text"
+                inputMode="numeric"
+                value={formatCurrencyInput(alokasiKas)}
+                onChange={(e) => setAlokasiKas(sanitizeCurrencyDigits(e.target.value))}
+                placeholder="0"
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono tabular-nums focus:border-teal-600 focus:outline-none"
               />
             </div>

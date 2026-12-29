@@ -1,7 +1,6 @@
 import type { PengajuanItem } from '../types/sipose';
 import {
   downloadFileViaGas,
-  hasDirectGasConfig,
   isLikelyStaticHost,
   staticGasApiRequest,
 } from './staticGasBackend';
@@ -169,6 +168,19 @@ export function formatRupiah(amount: number | string | undefined | null): string
   return `Rp ${Math.round(num).toLocaleString('id-ID')}`;
 }
 
+export function formatCurrencyInput(raw: string | number | undefined | null): string {
+  const digits = String(raw ?? '').replace(/\D/g, '');
+  if (!digits) return '';
+  const cleaned = digits.replace(/^0+(?=\d)/, '');
+  return cleaned.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+}
+
+export function sanitizeCurrencyDigits(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (!digits) return '';
+  return digits.replace(/^0+(?=\d)/, '');
+}
+
 export function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -327,10 +339,6 @@ export async function apiRequest<T>(
     body?: unknown;
   } = {}
 ): Promise<T> {
-  if (hasDirectGasConfig() || isLikelyStaticHost()) {
-    return staticGasApiRequest<T>(url, options);
-  }
-
   const headers: Record<string, string> = {};
   if (options.token) {
     headers['Authorization'] = `Bearer ${options.token}`;
@@ -364,7 +372,7 @@ export async function downloadProtectedFile(
   originalName: string,
   token: string
 ): Promise<void> {
-  if (storedName.startsWith('drive:') || hasDirectGasConfig() || isLikelyStaticHost()) {
+  if (storedName.startsWith('drive:') || isLikelyStaticHost()) {
     await downloadFileViaGas(storedName, originalName);
     return;
   }

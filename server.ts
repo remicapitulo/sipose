@@ -17,14 +17,33 @@ import type {
   UserRole,
   UsulanItem,
 } from './src/types/sipose.ts';
+import {
+  enqueueTidbSync,
+  flushPendingTidbWrites,
+  getTidbStatus,
+  initTidbPool,
+  isTidbConnected,
+  loadCoreFromTidb,
+  syncSnapshotToTidb,
+} from './server/tidbStore.ts';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DATA_DIR = path.resolve(__dirname, 'data');
-const UPLOADS_DIR = path.resolve(__dirname, 'uploads');
+const IS_SERVERLESS = Boolean(
+  process.env.NETLIFY ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.SIPOSE_SERVERLESS === 'true'
+);
+
+const DATA_DIR = IS_SERVERLESS
+  ? path.resolve('/tmp', 'sipose-data')
+  : path.resolve(__dirname, 'data');
+const UPLOADS_DIR = IS_SERVERLESS
+  ? path.resolve('/tmp', 'sipose-uploads')
+  : path.resolve(__dirname, 'uploads');
 const DB_PATH = path.resolve(DATA_DIR, 'sipose-db.json');
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -236,7 +255,7 @@ function createInitialDb(): SiposeDatabase {
       nama_yayasan: 'Yayasan Perguruan Islam Pondok Duta',
       tahun_ajaran: '2026/2027',
       spreadsheet_id: '1JI0NjVKcQzwlr5JDUgjGiQFz_3C-fTKJCFZqPhXFVY8',
-      drive_root_folder_id: '',
+      drive_root_folder_id: '13_Z4ML_0CQ6DRVkcmRHXf18PpwdqJa_i',
       gas_webapp_url:
         'https://script.google.com/macros/s/AKfycbwu0Oe1RQRvQe2-ITZvLTGtv4Y8Evq738JWmV1faG-pkuUntUqfBcgPqOO6hrtBdaiI/exec',
       last_sheets_sync: '',
@@ -284,9 +303,15 @@ function getEnvGasSecret(): string {
 }
 
 let lastGasPullAt = 0;
+let lastRujukanPullAt = 0;
+let lastTidbRefreshAt = 0;
 const GAS_PULL_COOLDOWN_MS = 15_000;
+const TIDB_REFRESH_COOLDOWN_MS = 8_000;
+let memoryDbCache: SiposeDatabase | null = null;
+let storageInitialized = false;
+let storageInitPromise: Promise<void> | null = null;
 
-function loadDb(): SiposeDatabase {
+function readLocalDbFile(): SiposeDatabase {
   const envGasUrl = getEnvGasUrl();
   if (!fs.existsSync(DB_PATH)) {
     const initial = createInitialDb();
@@ -303,8 +328,11 @@ function loadDb(): SiposeDatabase {
   if (!parsed.settings.spreadsheet_id) {
     parsed.settings.spreadsheet_id = '1JI0NjVKcQzwlr5JDUgjGiQFz_3C-fTKJCFZqPhXFVY8';
   }
-  if (parsed.settings.drive_root_folder_id === undefined) {
-    parsed.settings.drive_root_folder_id = '';
+  if (
+    !parsed.settings.drive_root_folder_id ||
+    parsed.settings.drive_root_folder_id === '1Rlur8ftvEa81gd0Gd6Fl5byajx5KigMH'
+  ) {
+    parsed.settings.drive_root_folder_id = '13_Z4ML_0CQ6DRVkcmRHXf18PpwdqJa_i';
   }
   if (parsed.settings.gas_webapp_url === undefined || (!parsed.settings.gas_webapp_url && envGasUrl)) {
     parsed.settings.gas_webapp_url = envGasUrl;
@@ -345,8 +373,27 @@ function loadDb(): SiposeDatabase {
   return parsed;
 }
 
+function loadDb(): SiposeDatabase {
+  if (isTidbConnected() && memoryDbCache) {
+    return memoryDbCache;
+  }
+  const local = readLocalDbFile();
+  if (isTidbConnected()) {
+    memoryDbCache = local;
+  }
+  return local;
+}
+
 function saveDb(db: SiposeDatabase): void {
+  if (isTidbConnected()) {
+    memoryDbCache = db;
+  }
+  // Keep local JSON mirror for fast boot fallback and to preserve external_referrals (USULAN_GURU)
+  // which are intentionally NOT stored in TiDB Cloud.
   fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2), 'utf8');
+  if (isTidbConnected()) {
+    enqueueTidbSync(db);
+  }
 }
 
 const SIPOSE_HEADERS_MAP: Record<string, string[]> = {
@@ -690,7 +737,12 @@ function applyImportedSheets(db: SiposeDatabase, body: Record<string, unknown>):
       if (key === 'NAMA_SEKOLAH') db.settings.nama_sekolah = val;
       if (key === 'NAMA_YAYASAN') db.settings.nama_yayasan = val;
       if (key === 'TAHUN_AJARAN_AKTIF') db.settings.tahun_ajaran = val;
-      if (key === 'ID_FOLDER_ROOT_DRIVE') db.settings.drive_root_folder_id = val;
+      if (key === 'ID_FOLDER_ROOT_DRIVE') {
+        db.settings.drive_root_folder_id =
+          val === '1Rlur8ftvEa81gd0Gd6Fl5byajx5KigMH'
+            ? '13_Z4ML_0CQ6DRVkcmRHXf18PpwdqJa_i'
+            : val;
+      }
       if (key === 'EMAIL_YAYASAN_DEFAULT') db.settings.email_yayasan_default = val;
       if (key === 'EMAIL_YAYASAN_CC') db.settings.email_yayasan_cc = val;
       if (key === 'ID_FOLDER_SALINAN_DRIVE') db.settings.drive_copy_folder_id = val;
@@ -1257,10 +1309,36 @@ async function fetchUsulanGuruViaGas(rawUrl: string): Promise<unknown[] | null> 
   }
 }
 
+async function refreshUsulanGuruFromSpreadsheet(force = false): Promise<number> {
+  const db = loadDb();
+  const rawUrl = getEffectiveGasUrl(db);
+  if (!rawUrl) return 0;
+  if (!force && db.external_referrals.length > 0 && Date.now() - lastRujukanPullAt < GAS_PULL_COOLDOWN_MS) {
+    return 0;
+  }
+  const rows = await fetchUsulanGuruViaGas(rawUrl);
+  if (!rows) return 0;
+  const count = parseUsulanGuruRows(rows, db);
+  lastRujukanPullAt = Date.now();
+  // Save locally without triggering a TiDB write since external_referrals stay on Google Spreadsheet.
+  if (isTidbConnected()) {
+    memoryDbCache = db;
+  }
+  fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2), 'utf8');
+  return count;
+}
+
 async function pullFromGasBridge(force = false): Promise<{ pulled: boolean; importedCount: number; error?: string }> {
   const db = loadDb();
   const rawUrl = getEffectiveGasUrl(db);
   if (!rawUrl) return { pulled: false, importedCount: 0 };
+
+  // When TiDB Cloud is active, automatic background pulls only refresh USULAN_GURU (Rujukan Eksternal)
+  // from Google Spreadsheet so TiDB stays the single source of truth for core SIPOSE data.
+  if (isTidbConnected() && !force) {
+    const ugCount = await refreshUsulanGuruFromSpreadsheet(false);
+    return { pulled: ugCount > 0, importedCount: ugCount };
+  }
 
   if (!force && db.users.length > 0 && Date.now() - lastGasPullAt < GAS_PULL_COOLDOWN_MS) {
     return { pulled: false, importedCount: 0 };
@@ -1505,7 +1583,7 @@ async function sendYayasanEmailViaGas(
     }
   }
 
-  const subject = `[SIPOSE][${item.nomor_pengajuan}] Pengajuan Anggaran: ${item.nama_program} (${item.unit})`;
+  const subject = `[${item.nomor_pengajuan}] Pengajuan Anggaran: ${item.nama_program}`;
   const driveFolderId = extractGoogleDriveFileId(
     db.settings.drive_copy_folder_id || db.settings.drive_root_folder_id || ''
   );
@@ -1835,9 +1913,127 @@ function saveBase64Attachments(
   return results;
 }
 
-async function startServer(): Promise<void> {
+async function hydrateCoreFromTidb(): Promise<boolean> {
+  if (!isTidbConnected()) return false;
+  const localSeed = readLocalDbFile();
+  const core = await loadCoreFromTidb();
+  if (!core.hasData) return false;
+  memoryDbCache = {
+    settings: {
+      ...localSeed.settings,
+      ...(core.settings || {}),
+    },
+    connected_databases:
+      core.connected_databases.length > 0
+        ? core.connected_databases
+        : localSeed.connected_databases,
+    // Rujukan Eksternal stays exclusively linked to Google Spreadsheet (USULAN_GURU)
+    external_referrals: memoryDbCache?.external_referrals?.length
+      ? memoryDbCache.external_referrals
+      : localSeed.external_referrals,
+    users: core.users,
+    rapbs: core.rapbs,
+    usulan: core.usulan,
+    pengajuan: core.pengajuan,
+    approval_logs: core.approval_logs,
+    audit_logs: core.audit_logs,
+  };
+  recalculateAllRapbs(memoryDbCache);
+  fs.writeFileSync(DB_PATH, JSON.stringify(memoryDbCache, null, 2), 'utf8');
+  lastTidbRefreshAt = Date.now();
+  return true;
+}
+
+async function ensureStorageInitialized(): Promise<void> {
+  if (storageInitialized) return;
+  if (storageInitPromise) {
+    await storageInitPromise;
+    return;
+  }
+
+  storageInitPromise = (async () => {
+    const tidbReady = await initTidbPool();
+    if (tidbReady) {
+      const hydrated = await hydrateCoreFromTidb();
+      if (hydrated) {
+        await refreshUsulanGuruFromSpreadsheet(true).catch(() => {});
+        console.log(
+          'SIPOSE storage mode: TiDB Cloud (core) + Google Spreadsheet (USULAN_GURU) + Google Drive (files)'
+        );
+      } else {
+        const localSeed = readLocalDbFile();
+        memoryDbCache = localSeed;
+        const bootPull = await pullFromGasBridge(true);
+        const bootDb = bootPull.pulled ? loadDb() : localSeed;
+        recalculateAllRapbs(bootDb);
+        memoryDbCache = bootDb;
+        fs.writeFileSync(DB_PATH, JSON.stringify(bootDb, null, 2), 'utf8');
+        const seeded = await syncSnapshotToTidb(bootDb, true);
+        if (seeded.synced) {
+          console.log(
+            'SIPOSE initial migration to TiDB Cloud complete:',
+            seeded.writtenTables.join(', ')
+          );
+        } else {
+          console.warn('SIPOSE initial migration to TiDB Cloud warning:', seeded.error);
+        }
+        lastTidbRefreshAt = Date.now();
+      }
+    } else {
+      const bootPull = await pullFromGasBridge(true);
+      if (!bootPull.pulled) {
+        const bootDb = readLocalDbFile();
+        recalculateAllRapbs(bootDb);
+        fs.writeFileSync(DB_PATH, JSON.stringify(bootDb, null, 2), 'utf8');
+      }
+      console.log(
+        'SIPOSE storage mode: local-json fallback (configure TIDB_* secrets to enable TiDB Cloud)'
+      );
+    }
+    storageInitialized = true;
+  })().finally(() => {
+    storageInitPromise = null;
+  });
+
+  await storageInitPromise;
+}
+
+export { flushPendingTidbWrites };
+
+export async function createSiposeApiApp(
+  options: { mountFrontend?: boolean } = {}
+): Promise<express.Express> {
+  const { mountFrontend = false } = options;
+  await ensureStorageInitialized();
+
   const app = express();
   app.use(express.json({ limit: '30mb' }));
+
+  // On serverless (Netlify Functions), refresh latest core snapshot from TiDB Cloud
+  // before mutating requests or when cache is stale so multiple containers stay in sync.
+  if (IS_SERVERLESS) {
+    app.use('/api', async (req, _res, next) => {
+      if (req.path === '/health') {
+        next();
+        return;
+      }
+      try {
+        await ensureStorageInitialized();
+        if (isTidbConnected()) {
+          const isMutation =
+            req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE';
+          const isStale = Date.now() - lastTidbRefreshAt > TIDB_REFRESH_COOLDOWN_MS;
+          if (isMutation || isStale) {
+            await flushPendingTidbWrites();
+            await hydrateCoreFromTidb();
+          }
+        }
+      } catch (err) {
+        console.warn('[TiDB Serverless Refresh]', err instanceof Error ? err.message : err);
+      }
+      next();
+    });
+  }
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -2960,7 +3156,7 @@ async function startServer(): Promise<void> {
         const ccList = parseEmailList(rawCc);
         item.email_yayasan_to = toList.join(', ');
         item.email_yayasan_cc = ccList.join(', ');
-        item.email_yayasan_subject = `[SIPOSE][${item.nomor_pengajuan}] Pengajuan Anggaran: ${item.nama_program} (${item.unit})`;
+        item.email_yayasan_subject = `[${item.nomor_pengajuan}] Pengajuan Anggaran: ${item.nama_program}`;
 
         emailResult = await sendYayasanEmailViaGas(db, item, {
           to: toList,
@@ -3150,7 +3346,7 @@ async function startServer(): Promise<void> {
       const ccList = parseEmailList(rawCc);
       item.email_yayasan_to = toList.join(', ');
       item.email_yayasan_cc = ccList.join(', ');
-      item.email_yayasan_subject = `[SIPOSE][${item.nomor_pengajuan}] Pengajuan Anggaran: ${item.nama_program} (${item.unit})`;
+      item.email_yayasan_subject = `[${item.nomor_pengajuan}] Pengajuan Anggaran: ${item.nama_program}`;
       emailResult = await sendYayasanEmailViaGas(db, item, {
         to: toList,
         cc: ccList,
@@ -3231,7 +3427,7 @@ async function startServer(): Promise<void> {
 
     item.email_yayasan_to = toList.join(', ');
     item.email_yayasan_cc = ccList.join(', ');
-    item.email_yayasan_subject = `[SIPOSE][${item.nomor_pengajuan}] Pengajuan Anggaran: ${item.nama_program} (${item.unit})`;
+    item.email_yayasan_subject = `[${item.nomor_pengajuan}] Pengajuan Anggaran: ${item.nama_program}`;
 
     const emailResult = await sendYayasanEmailViaGas(db, item, {
       to: toList,
@@ -4083,7 +4279,9 @@ async function startServer(): Promise<void> {
     res.json({ success: true, message: 'Koneksi database eksternal berhasil dihapus.' });
   });
 
-  app.get('/api/rujukan', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/rujukan', requireAuth, async (req: AuthedRequest, res) => {
+    // Always keep Rujukan Eksternal synced with Google Spreadsheet (IMPORTRANGE Portal Guru)
+    await refreshUsulanGuruFromSpreadsheet(false).catch(() => {});
     const db = loadDb();
     const user = req.authUser!;
     const isGlobal = user.role === 'Yayasan' || user.role === 'Super Admin';
@@ -4390,6 +4588,56 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // --- HYBRID STORAGE: TiDB Cloud STATUS & MANUAL MIGRATION ---
+  app.get('/api/tidb/status', requireAuth, requireRoles('Super Admin', 'Kepala Sekolah'), async (_req, res) => {
+    const db = loadDb();
+    const status = await getTidbStatus(db);
+    res.json({ success: true, data: status });
+  });
+
+  app.post('/api/tidb/migrate', requireAuth, requireRoles('Super Admin'), async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    if (!isTidbConnected()) {
+      const reconnected = await initTidbPool();
+      if (!reconnected) {
+        const status = await getTidbStatus(loadDb());
+        res.status(400).json({
+          success: false,
+          message:
+            status.missingEnv.length > 0
+              ? `Environment variable TiDB belum lengkap: ${status.missingEnv.join(', ')}`
+              : status.lastError || 'Gagal terhubung ke TiDB Cloud.',
+          data: status,
+        });
+        return;
+      }
+    }
+
+    const db = loadDb();
+    appendAudit(
+      db,
+      actor,
+      'MIGRATE_TIDB',
+      'Menyinkronkan 8 tabel inti SIPOSE ke TiDB Cloud (Rujukan Eksternal tetap di Google Spreadsheet & file di Google Drive).'
+    );
+    const syncRes = await syncSnapshotToTidb(db, true);
+    if (!syncRes.synced) {
+      res.status(502).json({
+        success: false,
+        message: syncRes.error || 'Gagal menyinkronkan data ke TiDB Cloud.',
+      });
+      return;
+    }
+    memoryDbCache = db;
+    fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2), 'utf8');
+    const status = await getTidbStatus(db);
+    res.json({
+      success: true,
+      message: `Migrasi ke TiDB Cloud berhasil (${syncRes.writtenTables.length} tabel inti tersinkron). Rujukan Eksternal tetap di Google Spreadsheet & file di Google Drive.`,
+      data: status,
+    });
+  });
+
   // --- SECURE FILE DOWNLOAD ---
   app.get('/api/files/:storedName', requireAuth, (req, res) => {
     const storedName = path.basename(req.params.storedName);
@@ -4402,35 +4650,37 @@ async function startServer(): Promise<void> {
   });
 
   // --- VITE / STATIC ---
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
-    });
+  if (mountFrontend) {
+    if (process.env.NODE_ENV !== 'production') {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(__dirname, 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.resolve(distDir, 'index.html'));
+      });
+    }
   }
 
-  const bootPull = await pullFromGasBridge(true);
-  if (!bootPull.pulled) {
-    const bootDb = loadDb();
-    recalculateAllRapbs(bootDb);
-    saveDb(bootDb);
-  }
+  return app;
+}
 
+async function startServer(): Promise<void> {
+  const app = await createSiposeApiApp({ mountFrontend: true });
   const PORT = Number(process.env.PORT) || 3000;
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SIPOSE server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (!IS_SERVERLESS) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

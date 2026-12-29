@@ -22,11 +22,13 @@ import {
   apiRequest,
   downloadProtectedFile,
   extractEmailReplies,
+  formatCurrencyInput,
   formatDisplayDate,
   formatFileSize,
   formatRupiah,
   getGmailThreadUrl,
   readFileAsBase64,
+  sanitizeCurrencyDigits,
 } from '../lib/api';
 import type {
   AppSettings,
@@ -79,6 +81,19 @@ interface InboxTarget {
 
 type TujuanReviewOption = 'KEPALA SEKOLAH' | 'KURIKULUM' | 'KESISWAAN';
 type EscalateTujuanOption = 'YAYASAN' | 'KEPALA SEKOLAH' | 'KURIKULUM' | 'KESISWAAN';
+
+function getShortReviewerNote(raw: string | undefined | null): string {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  const matches = [...text.matchAll(/\[[^\]]+\]\s*[^:\n]*:\s*/g)];
+  if (matches.length > 0) {
+    const last = matches[matches.length - 1];
+    const start = (last.index ?? 0) + last[0].length;
+    const latestBody = text.slice(start).replace(/\s+/g, ' ').trim();
+    if (latestBody) return latestBody;
+  }
+  return text.replace(/\s+/g, ' ').trim();
+}
 
 export function PengajuanTuView({
   token,
@@ -549,27 +564,25 @@ export function PengajuanTuView({
       {/* Hasil Review Kepala Sekolah (Kembali ke TU) */}
       {inboxHasilKepsek.length > 0 && (
         <div className="bg-white border border-emerald-200/90 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.04),0_6px_20px_-10px_rgba(15,23,42,0.05)] overflow-hidden">
-          <div className="px-6 py-4 border-b border-emerald-200/80 bg-emerald-50/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div className="px-5 py-4 border-b border-emerald-200/80 bg-emerald-50/70">
             <div className="flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+              <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
               <h2 className="text-sm font-bold text-emerald-950">
-                Hasil Review (Kepsek · Kurikulum · Kesiswaan) — Menunggu TU ({inboxHasilKepsek.length})
+                Hasil Review — Menunggu Tindak Lanjut TU ({inboxHasilKepsek.length})
               </h2>
             </div>
-            <span className="text-xs text-emerald-800">
-              TU bertugas sebagai jembatan resmi sebelum diteruskan ke tahap review berikutnya atau Yayasan
-            </span>
+            <p className="text-xs text-emerald-800/90 mt-1">
+              Teruskan hasil review Kepsek, Kurikulum, atau Kesiswaan ke tahap berikutnya maupun Yayasan.
+            </p>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
-                  <th className="py-3 px-4">No. Pengajuan</th>
-                  <th className="py-3 px-4">Unit</th>
-                  <th className="py-3 px-4">Program &amp; Catatan Terakhir</th>
-                  <th className="py-3 px-4 text-right">Nominal</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4 text-right">Aksi TU</th>
+                <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  <th className="py-3 px-5 w-[210px]">No. Pengajuan</th>
+                  <th className="py-3 px-4 min-w-[260px]">Program &amp; Status</th>
+                  <th className="py-3 px-4 w-[140px] text-right">Nominal</th>
+                  <th className="py-3 px-5 w-[195px] text-right">Aksi TU</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
@@ -586,39 +599,51 @@ export function PengajuanTuView({
                     p.status_pengajuan === 'Disetujui Kepala Sekolah (Menunggu TU)'
                       ? 'YAYASAN'
                       : 'KEPALA SEKOLAH';
-                  const lastReviewerNote =
-                    p.catatan_kepsek || p.catatan_kurikulum || p.catatan_kesiswaan || '-';
+                  const rawLastNote =
+                    p.catatan_kepsek || p.catatan_kurikulum || p.catatan_kesiswaan || '';
+                  const shortNote = getShortReviewerNote(rawLastNote);
                   return (
                     <tr key={p.pengajuan_id} className="hover:bg-sky-50/30 transition-colors">
-                      <td className="py-3 px-4">
+                      <td className="py-4 px-5 align-top">
                         <div className="font-mono text-xs font-semibold text-slate-800 whitespace-nowrap">
                           {p.nomor_pengajuan}
                         </div>
-                        <div className="text-[11px] text-slate-500 font-mono mt-0.5">
-                          {formatDisplayDate(p.tanggal_keputusan_kepsek || p.tanggal_pengajuan)}
+                        <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                          <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200/80 px-1.5 py-0.5 text-[10.5px] font-semibold text-slate-700 whitespace-nowrap">
+                            {p.unit}
+                          </span>
+                          <span className="text-[11px] text-slate-500 font-mono whitespace-nowrap">
+                            {formatDisplayDate(p.tanggal_keputusan_kepsek || p.tanggal_pengajuan)}
+                          </span>
                         </div>
                       </td>
-                      <td className="py-3 px-4 text-xs font-semibold text-slate-700">{p.unit}</td>
-                      <td className="py-3 px-4">
-                        <div className="font-semibold text-slate-900">{p.nama_program}</div>
-                        <div className="text-xs text-slate-600 mt-0.5 whitespace-pre-line line-clamp-2">
-                          {lastReviewerNote}
+                      <td className="py-4 px-4 align-top">
+                        <div className="font-semibold text-slate-900 leading-snug">
+                          {p.nama_program}
                         </div>
-                        {p.lampiran.length > 0 && (
-                          <div className="mt-1 inline-flex items-center gap-1 rounded-md bg-teal-50 border border-teal-200/80 px-1.5 py-0.5 text-[10.5px] font-medium text-teal-700">
-                            <Paperclip className="h-3 w-3" />
-                            <span>{p.lampiran.length} lampiran terbawa</span>
+                        {shortNote && (
+                          <div
+                            className="text-xs text-slate-500 mt-1 line-clamp-1 max-w-[420px]"
+                            title={rawLastNote}
+                          >
+                            Catatan: {shortNote}
                           </div>
                         )}
+                        <div className="mt-2 flex items-center gap-2 flex-wrap">
+                          <StatusTag status={p.status_pengajuan} />
+                          {p.lampiran.length > 0 && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-teal-50 border border-teal-200/80 px-2 py-0.5 text-[11px] font-medium text-teal-700 whitespace-nowrap shrink-0">
+                              <Paperclip className="h-3 w-3 shrink-0" />
+                              {p.lampiran.length} lampiran
+                            </span>
+                          )}
+                        </div>
                       </td>
-                      <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+                      <td className="py-4 px-4 align-top text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
                         {formatRupiah(p.nominal_pengajuan)}
                       </td>
-                      <td className="py-3 px-4">
-                        <StatusTag status={p.status_pengajuan} />
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                      <td className="py-4 px-5 align-top text-right">
+                        <div className="inline-flex flex-col items-stretch gap-1.5 w-[168px]">
                           {isApprovedReview && (
                             <>
                               <button
@@ -642,21 +667,32 @@ export function PengajuanTuView({
                                     }))
                                   );
                                 }}
-                                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
                               >
-                                <ArrowUpRight className="h-3.5 w-3.5" />
+                                <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
                                 {defaultForwardTarget === 'YAYASAN'
                                   ? 'Naikkan ke Yayasan'
                                   : 'Teruskan Review'}
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => openRevisiProcess(p)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                              >
-                                <RotateCcw className="h-3.5 w-3.5" />
-                                Revisi
-                              </button>
+                              <div className="grid grid-cols-2 gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openRevisiProcess(p)}
+                                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                                  Revisi
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openDeletePengajuanModal(p)}
+                                  title="Hapus pengajuan"
+                                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                                  Hapus
+                                </button>
+                              </div>
                             </>
                           )}
                           {isRejectedReview && (
@@ -667,40 +703,53 @@ export function PengajuanTuView({
                                   setRejectTarget(p);
                                   setCatatanPenutupanTu('');
                                 }}
-                                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 whitespace-nowrap"
+                                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 whitespace-nowrap"
                               >
-                                <Archive className="h-3.5 w-3.5" />
+                                <Archive className="h-3.5 w-3.5 shrink-0" />
                                 Catat &amp; Tutup
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => openRevisiProcess(p)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                              >
-                                <RotateCcw className="h-3.5 w-3.5" />
-                                Ajukan Ulang
-                              </button>
+                              <div className="grid grid-cols-2 gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openRevisiProcess(p)}
+                                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                                  Ulang
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openDeletePengajuanModal(p)}
+                                  title="Hapus pengajuan"
+                                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                                  Hapus
+                                </button>
+                              </div>
                             </>
                           )}
                           {!isApprovedReview && !isRejectedReview && (
-                            <button
-                              type="button"
-                              onClick={() => openRevisiProcess(p)}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 whitespace-nowrap"
-                            >
-                              <RotateCcw className="h-3.5 w-3.5" />
-                              Tindak Lanjuti
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openRevisiProcess(p)}
+                                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 whitespace-nowrap"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                                Tindak Lanjuti
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openDeletePengajuanModal(p)}
+                                title="Hapus pengajuan"
+                                className="inline-flex items-center justify-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
+                              >
+                                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                                Hapus
+                              </button>
+                            </>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => openDeletePengajuanModal(p)}
-                            title="Hapus pengajuan"
-                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            <span>Hapus</span>
-                          </button>
                         </div>
                       </td>
                     </tr>
@@ -715,9 +764,9 @@ export function PengajuanTuView({
       {/* Status Email Yayasan (Integrasi GAS 2-Arah) */}
       {sentToYayasanList.length > 0 && (
         <div className="bg-white border border-blue-200/80 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.04),0_6px_20px_-10px_rgba(15,23,42,0.05)] overflow-hidden">
-          <div className="px-6 py-4 border-b border-blue-200/70 bg-blue-50/60 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+          <div className="px-5 py-4 border-b border-blue-200/70 bg-blue-50/60 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Mail className="h-4 w-4 text-blue-600" />
+              <Mail className="h-4 w-4 text-blue-600 shrink-0" />
               <h2 className="text-sm font-bold text-blue-950">
                 Pengiriman &amp; Balasan Email Yayasan ({sentToYayasanList.length})
               </h2>
@@ -726,7 +775,7 @@ export function PengajuanTuView({
               type="button"
               onClick={handleSyncEmailReplies}
               disabled={syncingReplies}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-50 self-start disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-50 self-start whitespace-nowrap disabled:opacity-60"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncingReplies ? 'animate-spin' : ''}`} />
               <span>{syncingReplies ? 'Sinkronisasi...' : 'Sinkron Balasan Masuk'}</span>
@@ -735,13 +784,12 @@ export function PengajuanTuView({
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
-                  <th className="py-2.5 px-4">No. Pengajuan</th>
-                  <th className="py-2.5 px-4">Program &amp; Penerima</th>
-                  <th className="py-2.5 px-4">Salinan Drive</th>
-                  <th className="py-2.5 px-4">Status Email</th>
-                  <th className="py-2.5 px-4">Balasan Masuk</th>
-                  <th className="py-2.5 px-4 text-right">Aksi</th>
+                <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  <th className="py-3 px-5 w-[195px]">No. Pengajuan</th>
+                  <th className="py-3 px-4 min-w-[210px]">Program &amp; Penerima</th>
+                  <th className="py-3 px-4 w-[135px]">Status Email</th>
+                  <th className="py-3 px-4 min-w-[210px]">Balasan Masuk</th>
+                  <th className="py-3 px-5 w-[135px] text-right">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
@@ -752,31 +800,44 @@ export function PengajuanTuView({
                   const latestReply = replies.length > 0 ? replies[replies.length - 1] : null;
                   return (
                     <tr key={p.pengajuan_id} className="hover:bg-blue-50/20">
-                      <td className="py-3 px-4 whitespace-nowrap">
+                      <td className="py-4 px-5 align-top whitespace-nowrap">
                         <div className="font-mono font-semibold text-slate-800">
                           {p.nomor_pengajuan}
                         </div>
-                        <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                          {formatDisplayDate(p.email_yayasan_sent_at || p.tanggal_kirim_yayasan)}
+                        <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                          <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200/80 px-1.5 py-0.5 text-[10.5px] font-semibold text-slate-700">
+                            {p.unit}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-400">
+                            {formatDisplayDate(p.email_yayasan_sent_at || p.tanggal_kirim_yayasan)}
+                          </span>
                         </div>
                       </td>
-                      <td className="py-3 px-4">
-                        <div className="font-semibold text-slate-900">{p.nama_program}</div>
-                        <div className="text-[11px] text-slate-500 mt-0.5">
+                      <td className="py-4 px-4 align-top">
+                        <div className="text-sm font-semibold text-slate-900 leading-snug">
+                          {p.nama_program}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-1 truncate max-w-[280px]">
                           {p.email_yayasan_to || settings?.email_yayasan_default || 'Belum diisi'}
                         </div>
-                      </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        {copyCount > 0 ? (
-                          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
-                            <Link2 className="h-3 w-3" />
-                            {copyCount} salinan file
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">-</span>
+                        {(p.lampiran.length > 0 || copyCount > 0) && (
+                          <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                            {p.lampiran.length > 0 && (
+                              <span className="inline-flex items-center gap-1 rounded-md bg-teal-50 border border-teal-200/80 px-1.5 py-0.5 text-[10.5px] font-medium text-teal-700 whitespace-nowrap">
+                                <Paperclip className="h-3 w-3 shrink-0" />
+                                {p.lampiran.length} lampiran
+                              </span>
+                            )}
+                            {copyCount > 0 && (
+                              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-700 whitespace-nowrap">
+                                <Link2 className="h-3 w-3 shrink-0" />
+                                {copyCount} salinan
+                              </span>
+                            )}
+                          </div>
                         )}
                       </td>
-                      <td className="py-3 px-4 whitespace-nowrap">
+                      <td className="py-4 px-4 align-top whitespace-nowrap">
                         {status === 'TERKIRIM' ? (
                           <span className="inline-flex items-center rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
                             Terkirim
@@ -787,7 +848,10 @@ export function PengajuanTuView({
                               Gagal Kirim
                             </span>
                             {p.email_yayasan_error && (
-                              <div className="text-[10.5px] text-rose-600 mt-0.5 max-w-[200px] truncate" title={p.email_yayasan_error}>
+                              <div
+                                className="text-[10.5px] text-rose-600 mt-1 max-w-[140px] truncate"
+                                title={p.email_yayasan_error}
+                              >
                                 {p.email_yayasan_error}
                               </div>
                             )}
@@ -798,14 +862,14 @@ export function PengajuanTuView({
                           </span>
                         )}
                       </td>
-                      <td className="py-3 px-4">
+                      <td className="py-4 px-4 align-top">
                         {latestReply ? (
                           <button
                             type="button"
                             onClick={() => setReplyDetailTarget(p)}
-                            className="text-left group max-w-[260px] rounded-lg border border-indigo-200/80 bg-indigo-50/70 px-2.5 py-1.5 hover:bg-indigo-100/70 transition-colors"
+                            className="w-full text-left max-w-[260px] rounded-lg border border-indigo-200/80 bg-indigo-50/70 px-2.5 py-1.5 hover:bg-indigo-100/70 transition-colors"
                           >
-                            <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700">
+                            <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-700 whitespace-nowrap">
                               <MessageSquareText className="h-3 w-3 shrink-0" />
                               <span>{replies.length} balasan masuk</span>
                             </div>
@@ -820,13 +884,13 @@ export function PengajuanTuView({
                           <span className="text-[11px] text-slate-400">Belum ada balasan</span>
                         )}
                       </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                      <td className="py-4 px-5 align-top text-right whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => openResendModal(p)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 whitespace-nowrap"
                         >
-                          <Mail className="h-3.5 w-3.5" />
+                          <Mail className="h-3.5 w-3.5 shrink-0" />
                           <span>{status === 'TERKIRIM' ? 'Kirim Ulang' : 'Kirim Email'}</span>
                         </button>
                       </td>
@@ -842,8 +906,8 @@ export function PengajuanTuView({
       {/* Revisi Inbox (if any) */}
       {inboxRevisi.length > 0 && (
         <div className="bg-white border border-amber-200 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.04),0_6px_20px_-10px_rgba(15,23,42,0.05)] overflow-hidden">
-          <div className="px-6 py-4 border-b border-amber-200 bg-amber-50/70 flex items-center gap-2">
-            <RotateCcw className="h-4 w-4 text-amber-700" />
+          <div className="px-5 py-4 border-b border-amber-200 bg-amber-50/70 flex items-center gap-2">
+            <RotateCcw className="h-4 w-4 text-amber-700 shrink-0" />
             <h2 className="text-sm font-bold text-amber-900">
               Dokumen Perlu Revisi ({inboxRevisi.length})
             </h2>
@@ -851,67 +915,86 @@ export function PengajuanTuView({
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
-                  <th className="py-3 px-4">No. Pengajuan</th>
-                  <th className="py-3 px-4">Unit</th>
-                  <th className="py-3 px-4">Program &amp; Catatan Revisi</th>
-                  <th className="py-3 px-4 text-right">Nominal</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4 text-right">Aksi</th>
+                <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  <th className="py-3 px-5 w-[210px]">No. Pengajuan</th>
+                  <th className="py-3 px-4 min-w-[260px]">Program &amp; Catatan Revisi</th>
+                  <th className="py-3 px-4 w-[140px] text-right">Nominal</th>
+                  <th className="py-3 px-5 w-[180px] text-right">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
-                {inboxRevisi.map((p) => (
-                  <tr key={p.pengajuan_id} className="hover:bg-amber-50/30 transition-colors">
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      <div className="font-mono text-xs font-semibold text-slate-800">
-                        {p.nomor_pengajuan}
-                      </div>
-                      <div className="text-[11px] text-slate-500 font-mono mt-0.5">
-                        {formatDisplayDate(p.tanggal_pengajuan)}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-xs font-semibold text-slate-700">{p.unit}</td>
-                    <td className="py-3 px-4">
-                      <div className="font-semibold text-slate-900">{p.nama_program}</div>
-                      <div className="text-xs text-amber-800 mt-0.5 whitespace-pre-line line-clamp-2">
-                        Alasan Revisi:{' '}
-                        {p.catatan_yayasan ||
-                          p.catatan_kepsek ||
-                          p.catatan_kurikulum ||
-                          p.catatan_kesiswaan ||
-                          '-'}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
-                      {formatRupiah(p.nominal_pengajuan)}
-                    </td>
-                    <td className="py-3 px-4">
-                      <StatusTag status={p.status_pengajuan} />
-                    </td>
-                    <td className="py-3 px-4 text-right">
-                      <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
-                        <button
-                          type="button"
-                          onClick={() => openRevisiProcess(p)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 whitespace-nowrap"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          Perbaiki Data
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openDeletePengajuanModal(p)}
-                          title="Hapus pengajuan"
-                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          <span>Hapus</span>
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {inboxRevisi.map((p) => {
+                  const rawRevisi =
+                    p.catatan_yayasan ||
+                    p.catatan_kepsek ||
+                    p.catatan_kurikulum ||
+                    p.catatan_kesiswaan ||
+                    '';
+                  const shortRevisi = getShortReviewerNote(rawRevisi);
+                  return (
+                    <tr key={p.pengajuan_id} className="hover:bg-amber-50/30 transition-colors">
+                      <td className="py-4 px-5 align-top whitespace-nowrap">
+                        <div className="font-mono text-xs font-semibold text-slate-800">
+                          {p.nomor_pengajuan}
+                        </div>
+                        <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                          <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200/80 px-1.5 py-0.5 text-[10.5px] font-semibold text-slate-700">
+                            {p.unit}
+                          </span>
+                          <span className="text-[11px] text-slate-500 font-mono">
+                            {formatDisplayDate(p.tanggal_pengajuan)}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-4 px-4 align-top">
+                        <div className="font-semibold text-slate-900 leading-snug">
+                          {p.nama_program}
+                        </div>
+                        {shortRevisi && (
+                          <div
+                            className="text-xs text-amber-800 mt-1 line-clamp-1 max-w-[420px]"
+                            title={rawRevisi}
+                          >
+                            Alasan: {shortRevisi}
+                          </div>
+                        )}
+                        <div className="mt-2 flex items-center gap-2 flex-wrap">
+                          <StatusTag status={p.status_pengajuan} />
+                          {p.lampiran.length > 0 && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-teal-50 border border-teal-200/80 px-2 py-0.5 text-[11px] font-medium text-teal-700 whitespace-nowrap shrink-0">
+                              <Paperclip className="h-3 w-3 shrink-0" />
+                              {p.lampiran.length} lampiran
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-4 px-4 align-top text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+                        {formatRupiah(p.nominal_pengajuan)}
+                      </td>
+                      <td className="py-4 px-5 align-top text-right">
+                        <div className="inline-flex flex-col items-stretch gap-1.5 w-[150px]">
+                          <button
+                            type="button"
+                            onClick={() => openRevisiProcess(p)}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 whitespace-nowrap"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                            Perbaiki Data
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openDeletePengajuanModal(p)}
+                            title="Hapus pengajuan"
+                            className="inline-flex items-center justify-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
+                          >
+                            <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                            <span>Hapus</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -920,10 +1003,10 @@ export function PengajuanTuView({
 
       {/* Kotak Masuk Usulan Baru */}
       <div className="bg-white border border-slate-200/80 rounded-2xl shadow-[0_1px_3px_rgba(15,23,42,0.04),0_6px_20px_-10px_rgba(15,23,42,0.05)] overflow-hidden">
-        <div className="px-6 py-4 border-b border-slate-200/80 flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-slate-200/80 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Inbox className="h-4 w-4 text-emerald-600" />
-            <h2 className="text-base font-bold text-slate-900">
+            <Inbox className="h-4 w-4 text-emerald-600 shrink-0" />
+            <h2 className="text-sm font-bold text-slate-900">
               Kotak Masuk Usulan Program ({inboxUsulan.length})
             </h2>
           </div>
@@ -931,52 +1014,56 @@ export function PengajuanTuView({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-500">
-                <th className="py-3 px-4">ID Usulan</th>
-                <th className="py-3 px-4">Unit</th>
-                <th className="py-3 px-4">Program Kerja &amp; Pengusul</th>
-                <th className="py-3 px-4 text-right">Estimasi Awal</th>
-                <th className="py-3 px-4 text-right">Aksi</th>
+              <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                <th className="py-3 px-5 w-[195px]">ID Usulan</th>
+                <th className="py-3 px-4 min-w-[260px]">Program Kerja &amp; Pengusul</th>
+                <th className="py-3 px-4 w-[145px] text-right">Estimasi Awal</th>
+                <th className="py-3 px-5 w-[205px] text-right">Aksi</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-sm">
               {inboxUsulan.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-12 text-center text-slate-500 text-sm">
+                  <td colSpan={4} className="py-10 text-center text-slate-500 text-sm">
                     Kotak masuk usulan baru sedang kosong. Semua usulan telah diproses.
                   </td>
                 </tr>
               ) : (
                 inboxUsulan.map((item) => (
                   <tr key={item.usulan_id} className="hover:bg-slate-50/80 transition-colors">
-                    <td className="py-3 px-4 whitespace-nowrap">
+                    <td className="py-4 px-5 align-top whitespace-nowrap">
                       <div className="font-mono text-xs font-semibold text-slate-700">
                         {item.usulan_id}
                       </div>
-                      <div className="text-[11px] text-slate-400 font-mono mt-0.5">
-                        {formatDisplayDate(item.tanggal_usulan)}
+                      <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                        <span className="inline-flex items-center rounded-md bg-slate-100 border border-slate-200/80 px-1.5 py-0.5 text-[10.5px] font-semibold text-slate-700">
+                          {item.unit}
+                        </span>
+                        <span className="text-[11px] text-slate-400 font-mono">
+                          {formatDisplayDate(item.tanggal_usulan)}
+                        </span>
                       </div>
                     </td>
-                    <td className="py-3 px-4 text-xs font-semibold text-slate-700">{item.unit}</td>
-                    <td className="py-3 px-4">
-                      <div className="font-semibold text-slate-900">{item.nama_program}</div>
-                      <div className="text-xs text-slate-500 mt-0.5">
-                        Pengusul: {item.pengusul_nama} · Sumber usulan: {item.sumber_dana_usulan} ·
-                        Pelaksanaan:{' '}
+                    <td className="py-4 px-4 align-top">
+                      <div className="font-semibold text-slate-900 leading-snug">
+                        {item.nama_program}
+                      </div>
+                      <div className="text-xs text-slate-500 mt-1">
+                        Pengusul: {item.pengusul_nama} · {item.sumber_dana_usulan} ·{' '}
                         {formatDisplayDate(item.waktu_pelaksanaan, { includeTime: false })}
                       </div>
                     </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+                    <td className="py-4 px-4 align-top text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
                       {formatRupiah(item.estimasi_biaya)}
                     </td>
-                    <td className="py-3 px-4 text-right">
-                      <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                    <td className="py-4 px-5 align-top text-right whitespace-nowrap">
+                      <div className="inline-flex items-center justify-end gap-1.5">
                         <button
                           type="button"
                           onClick={() => openNewProcess(item)}
                           className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 whitespace-nowrap"
                         >
-                          <Settings2 className="h-3.5 w-3.5" />
+                          <Settings2 className="h-3.5 w-3.5 shrink-0" />
                           Proses Transaksi
                         </button>
                         <button
@@ -988,7 +1075,7 @@ export function PengajuanTuView({
                           title="Hapus usulan program"
                           className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100 whitespace-nowrap"
                         >
-                          <Trash2 className="h-3.5 w-3.5" />
+                          <Trash2 className="h-3.5 w-3.5 shrink-0" />
                           <span>Hapus</span>
                         </button>
                       </div>
@@ -1098,10 +1185,11 @@ export function PengajuanTuView({
                       Nominal Riil Dana BOS (Rp)
                     </label>
                     <input
-                      type="number"
-                      min={0}
-                      value={nominalBos}
-                      onChange={(e) => setNominalBos(e.target.value)}
+                      type="text"
+                      inputMode="numeric"
+                      value={formatCurrencyInput(nominalBos)}
+                      onChange={(e) => setNominalBos(sanitizeCurrencyDigits(e.target.value))}
+                      placeholder="0"
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono tabular-nums focus:border-teal-600 focus:outline-none"
                     />
                   </div>
@@ -1112,10 +1200,11 @@ export function PengajuanTuView({
                       Nominal Riil Kas Sekolah (Rp)
                     </label>
                     <input
-                      type="number"
-                      min={0}
-                      value={nominalKas}
-                      onChange={(e) => setNominalKas(e.target.value)}
+                      type="text"
+                      inputMode="numeric"
+                      value={formatCurrencyInput(nominalKas)}
+                      onChange={(e) => setNominalKas(sanitizeCurrencyDigits(e.target.value))}
+                      placeholder="0"
                       className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono tabular-nums focus:border-teal-600 focus:outline-none"
                     />
                   </div>

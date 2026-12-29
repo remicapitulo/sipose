@@ -1,6 +1,15 @@
 import { useMemo, useState } from 'react';
 import { Building2, CheckCheck, Download, ExternalLink, FileSignature, MessageSquareText, RefreshCw, RotateCcw, X } from 'lucide-react';
-import { apiRequest, downloadProtectedFile, extractEmailReplies, formatDisplayDate, formatRupiah, getGmailThreadUrl } from '../lib/api';
+import {
+  apiRequest,
+  downloadProtectedFile,
+  extractEmailReplies,
+  formatCurrencyInput,
+  formatDisplayDate,
+  formatRupiah,
+  getGmailThreadUrl,
+  sanitizeCurrencyDigits,
+} from '../lib/api';
 import type { PengajuanItem } from '../types/sipose';
 import { Modal } from './Modal';
 import { NoteHistoryPanel } from './NoteHistoryPanel';
@@ -292,10 +301,11 @@ export function ReviewYayasanView({
                 Nominal Anggaran Disetujui (Rp)
               </label>
               <input
-                type="number"
-                min={0}
-                value={nominalDisetujui}
-                onChange={(e) => setNominalDisetujui(e.target.value)}
+                type="text"
+                inputMode="numeric"
+                value={formatCurrencyInput(nominalDisetujui)}
+                onChange={(e) => setNominalDisetujui(sanitizeCurrencyDigits(e.target.value))}
+                placeholder="0"
                 className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-base font-bold font-mono tabular-nums text-teal-700 focus:border-teal-600 focus:outline-none"
               />
               <div className="mt-1 flex items-center justify-between text-xs text-slate-500 font-mono tabular-nums">

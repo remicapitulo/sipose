@@ -21,9 +21,11 @@ const GAS_URL_STORAGE_KEY = 'sipose_gas_url';
 const DB_CACHE_STORAGE_KEY = 'sipose_static_db_v1';
 const SESSION_STORAGE_KEY = 'sipose_static_session_v1';
 const DEFAULT_SPREADSHEET_ID = '1JI0NjVKcQzwlr5JDUgjGiQFz_3C-fTKJCFZqPhXFVY8';
+const DEFAULT_DRIVE_FOLDER_ID = '13_Z4ML_0CQ6DRVkcmRHXf18PpwdqJa_i';
 const DEFAULT_GAS_WEBAPP_URL =
   'https://script.google.com/macros/s/AKfycbwu0Oe1RQRvQe2-ITZvLTGtv4Y8Evq738JWmV1faG-pkuUntUqfBcgPqOO6hrtBdaiI/exec';
 const RETIRED_SPREADSHEET_IDS = new Set(['1vxSU9QHdlQVuEFVV0q9LwqXyq-YSVmu8Dr44Qyr-csQ']);
+const RETIRED_DRIVE_FOLDER_IDS = new Set(['1Rlur8ftvEa81gd0Gd6Fl5byajx5KigMH']);
 const RETIRED_GAS_URLS = new Set([
   'https://script.google.com/macros/s/AKfycbya9TTbGVK35Qold91BCr9Xuem_eWr5Wf6O-CbyuePB9CyR7rIbq-slNnfHUAOPyGXt5w/exec',
 ]);
@@ -290,7 +292,7 @@ function createEmptyDb(): StaticDatabase {
       nama_yayasan: 'Yayasan Perguruan Islam Pondok Duta',
       tahun_ajaran: '2026/2027',
       spreadsheet_id: DEFAULT_SPREADSHEET_ID,
-      drive_root_folder_id: '',
+      drive_root_folder_id: DEFAULT_DRIVE_FOLDER_ID,
       gas_webapp_url: gasUrl,
       last_sheets_sync: '',
       email_yayasan_default: '',
@@ -336,6 +338,11 @@ function loadDb(): StaticDatabase {
       const rawCachedGas = String(parsed.settings?.gas_webapp_url || '').trim();
       const nextGasUrl =
         configuredGas || (rawCachedGas && !RETIRED_GAS_URLS.has(rawCachedGas) ? rawCachedGas : DEFAULT_GAS_WEBAPP_URL);
+      const cachedDriveFolder = String(parsed.settings?.drive_root_folder_id || '').trim();
+      const nextDriveFolder =
+        !cachedDriveFolder || RETIRED_DRIVE_FOLDER_IDS.has(cachedDriveFolder)
+          ? DEFAULT_DRIVE_FOLDER_ID
+          : cachedDriveFolder;
       return {
         ...base,
         ...parsed,
@@ -343,6 +350,7 @@ function loadDb(): StaticDatabase {
           ...base.settings,
           ...(parsed.settings || {}),
           spreadsheet_id: nextSsId,
+          drive_root_folder_id: nextDriveFolder,
           gas_webapp_url: nextGasUrl,
         },
         connected_databases: Array.isArray(parsed.connected_databases)
@@ -910,7 +918,11 @@ function applyImportedSheets(db: StaticDatabase, body: Record<string, unknown>):
       if (key === 'SPREADSHEET_ID') {
         db.settings.spreadsheet_id = RETIRED_SPREADSHEET_IDS.has(val) ? DEFAULT_SPREADSHEET_ID : val;
       }
-      if (key === 'ID_FOLDER_ROOT_DRIVE') db.settings.drive_root_folder_id = val;
+      if (key === 'ID_FOLDER_ROOT_DRIVE') {
+        db.settings.drive_root_folder_id = RETIRED_DRIVE_FOLDER_IDS.has(val)
+          ? DEFAULT_DRIVE_FOLDER_ID
+          : val;
+      }
       if (key === 'EMAIL_YAYASAN_DEFAULT') db.settings.email_yayasan_default = val;
       if (key === 'EMAIL_YAYASAN_CC') db.settings.email_yayasan_cc = val;
       if (key === 'ID_FOLDER_SALINAN_DRIVE') db.settings.drive_copy_folder_id = val;
@@ -1449,13 +1461,20 @@ function normalizeDriveLinks(
 async function uploadAttachmentsViaGas(
   db: StaticDatabase,
   filesInput: unknown,
-  uploaderName: string
+  uploaderName: string,
+  unit?: string
 ): Promise<LampiranFile[]> {
   if (!Array.isArray(filesInput) || filesInput.length === 0) return [];
   const rawList = filesInput
     .slice(0, 5)
     .filter((f): f is { name: string; base64: string } => Boolean(f && typeof f === 'object' && (f as { base64?: unknown }).base64));
   if (rawList.length === 0) return [];
+
+  const normalizedUnit = String(unit || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9 _-]/g, '')
+    .replace(/\s+/g, ' ');
 
   const gasUrl = getConfiguredGasUrl() || db.settings.gas_webapp_url;
   if (gasUrl) {
@@ -1464,6 +1483,7 @@ async function uploadAttachmentsViaGas(
         action: 'upload_files',
         payload: {
           folder_id: extractDriveId(db.settings.drive_root_folder_id || ''),
+          unit: normalizedUnit,
           uploaded_by: uploaderName,
           files: rawList,
         },
@@ -1552,7 +1572,7 @@ async function sendYayasanEmail(
     };
   });
 
-  const subject = `[SIPOSE][${item.nomor_pengajuan}] Pengajuan Anggaran: ${item.nama_program} (${item.unit})`;
+  const subject = `[${item.nomor_pengajuan}] Pengajuan Anggaran: ${item.nama_program}`;
   try {
     const json = (await gasPostJson(gasUrl, {
       action: 'send_yayasan_email',
@@ -1896,7 +1916,10 @@ export async function staticGasApiRequest<T>(
         ? 'Waka Kesiswaan'
         : 'Kepala Sekolah';
 
-    const uploaded = await uploadAttachmentsViaGas(db, body.files, user.nama);
+    const targetUnit = pengajuanId
+      ? db.pengajuan.find((p) => p.pengajuan_id === pengajuanId)?.unit
+      : db.usulan.find((u) => u.usulan_id === usulanId)?.unit;
+    const uploaded = await uploadAttachmentsViaGas(db, body.files, user.nama, targetUnit);
     const ts = nowFormatted();
     const catatanTu = String(body.catatan_tu || '').trim();
     const manualNomor = String(body.nomor_pengajuan || '').trim();
@@ -2132,7 +2155,7 @@ export async function staticGasApiRequest<T>(
     const prev = item.status_pengajuan;
     const catatan = String(body.catatan_tu || body.catatan_tu_yayasan || '').trim();
     const rawFiles = Array.isArray(body.files) ? (body.files as Array<{ name: string; base64: string }>) : [];
-    const uploaded = await uploadAttachmentsViaGas(db, rawFiles, user.nama);
+    const uploaded = await uploadAttachmentsViaGas(db, rawFiles, user.nama, item.unit);
     if (uploaded.length > 0) item.lampiran = mergeLampiran(item.lampiran, uploaded);
     if (Array.isArray(body.drive_links)) {
       const normalized = normalizeDriveLinks(body.drive_links);
@@ -2249,7 +2272,15 @@ export async function staticGasApiRequest<T>(
     if (emailRes.copiedFiles.length > 0) item.copied_drive_files = emailRes.copiedFiles;
     saveDb(db);
     await pushToGas(db);
-    return { success: true, message: `Email pengajuan ${item.nomor_pengajuan} berhasil dikirim ke ${item.email_yayasan_to}.`, data: item } as T;
+    const failedAttNote =
+      emailRes.failedDriveFiles.length > 0
+        ? ` (Peringatan: ${emailRes.failedDriveFiles.length} lampiran gagal dibaca dari Drive: ${emailRes.failedDriveFiles.join(', ')})`
+        : '';
+    return {
+      success: true,
+      message: `Email pengajuan ${item.nomor_pengajuan} berhasil dikirim ke ${item.email_yayasan_to}${failedAttNote}.`,
+      data: item,
+    } as T;
   }
 
   // --- SYNC EMAIL REPLIES (MANUAL INBOUND) ---
