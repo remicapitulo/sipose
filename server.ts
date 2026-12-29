@@ -1402,7 +1402,17 @@ async function pullFromGasBridge(force = false): Promise<{ pulled: boolean; impo
   }
 }
 
-async function pushToGasBridge(db: SiposeDatabase): Promise<{ pushed: boolean; error?: string }> {
+async function pushToGasBridge(
+  db: SiposeDatabase,
+  options: { force?: boolean } = {}
+): Promise<{ pushed: boolean; error?: string }> {
+  // When TiDB Cloud is active, core SIPOSE data is stored exclusively in TiDB Cloud.
+  // Skip automatic full 13-sheet GAS pushes on every save so writes are fast and never double-written.
+  // Manual backup pushes pass { force: true }, and Rujukan Eksternal (USULAN_GURU) uses pushUsulanGuruToGasBridge().
+  if (isTidbConnected() && !options.force) {
+    return { pushed: false };
+  }
+
   const rawUrl = getEffectiveGasUrl(db);
   if (!rawUrl) return { pushed: false };
 
@@ -4565,7 +4575,7 @@ export async function createSiposeApiApp(
       return;
     }
 
-    const pushRes = await pushToGasBridge(db);
+    const pushRes = await pushToGasBridge(db, { force: true });
     if (!pushRes.pushed) {
       res.status(502).json({ success: false, message: pushRes.error || 'Gagal mengirim data ke GAS.' });
       return;
