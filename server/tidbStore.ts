@@ -80,8 +80,28 @@ let lastSyncAt = '';
 let lastError = '';
 let activeDbName = 'sipose_db';
 
-// Cached per-collection digests so unchanged tables consume zero TiDB Request Units.
+// Cached per-collection digests and per-row digests so unchanged tables/rows consume zero TiDB Request Units.
 const lastCollectionHashes: Record<string, string> = {};
+const lastRowHashes: Record<string, Map<string, string>> = {};
+
+function getRowHashMap(table: string): Map<string, string> {
+  let map = lastRowHashes[table];
+  if (!map) {
+    map = new Map<string, string>();
+    lastRowHashes[table] = map;
+  }
+  return map;
+}
+
+function seedRowHashes<T>(table: string, items: T[], getId: (item: T) => string | undefined): void {
+  const map = new Map<string, string>();
+  for (const item of items) {
+    const id = getId(item);
+    if (!id) continue;
+    map.set(id, hashPayload(item));
+  }
+  lastRowHashes[table] = map;
+}
 
 // Serialized async write queue to keep TiDB updates strictly ordered.
 let pendingSnapshot: TidbSiposeDatabase | null = null;
@@ -140,102 +160,119 @@ function buildSslConfig() {
 }
 
 async function ensureSchema(conn: PoolConnection): Promise<void> {
+  // Check existing tables in a single query instead of running 8 sequential DDL round-trips on every cold start.
+  const [existingRows] = await conn.query<RowDataPacket[]>('SHOW TABLES');
+  const existing = new Set(
+    existingRows
+      .map((r) => String(Object.values(r)[0] || '').toLowerCase())
+      .filter(Boolean)
+  );
+
   // Note: external_referrals (Rujukan Eksternal / USULAN_GURU) is intentionally NOT stored here;
   // it stays directly synced with Google Spreadsheet to preserve bidirectional IMPORTRANGE links.
-  await conn.query(`
-    CREATE TABLE IF NOT EXISTS sipose_settings (
-      id VARCHAR(32) NOT NULL PRIMARY KEY,
-      data JSON NOT NULL,
-      updated_at VARCHAR(40) NOT NULL DEFAULT ''
-    )
-  `);
+  const ddlStatements: Array<[string, string]> = [
+    [
+      'sipose_settings',
+      `CREATE TABLE IF NOT EXISTS sipose_settings (
+        id VARCHAR(32) NOT NULL PRIMARY KEY,
+        data JSON NOT NULL,
+        updated_at VARCHAR(40) NOT NULL DEFAULT ''
+      )`,
+    ],
+    [
+      'sipose_connected_databases',
+      `CREATE TABLE IF NOT EXISTS sipose_connected_databases (
+        db_id VARCHAR(64) NOT NULL PRIMARY KEY,
+        nama_sistem VARCHAR(160) NOT NULL DEFAULT '',
+        peran VARCHAR(40) NOT NULL DEFAULT 'UTAMA',
+        aktif TINYINT(1) NOT NULL DEFAULT 1,
+        data JSON NOT NULL,
+        updated_at VARCHAR(40) NOT NULL DEFAULT ''
+      )`,
+    ],
+    [
+      'sipose_users',
+      `CREATE TABLE IF NOT EXISTS sipose_users (
+        user_id VARCHAR(64) NOT NULL PRIMARY KEY,
+        username VARCHAR(120) NOT NULL,
+        email VARCHAR(190) NOT NULL DEFAULT '',
+        role VARCHAR(40) NOT NULL DEFAULT '',
+        unit VARCHAR(24) NOT NULL DEFAULT '',
+        status_aktif VARCHAR(20) NOT NULL DEFAULT 'AKTIF',
+        data JSON NOT NULL,
+        updated_at VARCHAR(40) NOT NULL DEFAULT '',
+        UNIQUE KEY idx_sipose_users_username (username)
+      )`,
+    ],
+    [
+      'sipose_rapbs',
+      `CREATE TABLE IF NOT EXISTS sipose_rapbs (
+        rapbs_id VARCHAR(64) NOT NULL PRIMARY KEY,
+        tahun_anggaran VARCHAR(24) NOT NULL DEFAULT '',
+        unit VARCHAR(24) NOT NULL DEFAULT '',
+        kode_anggaran VARCHAR(80) NOT NULL DEFAULT '',
+        status_aktif VARCHAR(20) NOT NULL DEFAULT 'AKTIF',
+        data JSON NOT NULL,
+        updated_at VARCHAR(40) NOT NULL DEFAULT '',
+        KEY idx_sipose_rapbs_unit (unit),
+        KEY idx_sipose_rapbs_tahun (tahun_anggaran)
+      )`,
+    ],
+    [
+      'sipose_usulan',
+      `CREATE TABLE IF NOT EXISTS sipose_usulan (
+        usulan_id VARCHAR(64) NOT NULL PRIMARY KEY,
+        unit VARCHAR(24) NOT NULL DEFAULT '',
+        pengusul_id VARCHAR(64) NOT NULL DEFAULT '',
+        status_usulan VARCHAR(80) NOT NULL DEFAULT '',
+        data JSON NOT NULL,
+        updated_at VARCHAR(40) NOT NULL DEFAULT '',
+        KEY idx_sipose_usulan_unit (unit),
+        KEY idx_sipose_usulan_status (status_usulan)
+      )`,
+    ],
+    [
+      'sipose_pengajuan',
+      `CREATE TABLE IF NOT EXISTS sipose_pengajuan (
+        pengajuan_id VARCHAR(64) NOT NULL PRIMARY KEY,
+        nomor_pengajuan VARCHAR(80) NOT NULL DEFAULT '',
+        unit VARCHAR(24) NOT NULL DEFAULT '',
+        status_pengajuan VARCHAR(80) NOT NULL DEFAULT '',
+        data JSON NOT NULL,
+        updated_at VARCHAR(40) NOT NULL DEFAULT '',
+        KEY idx_sipose_pengajuan_unit (unit),
+        KEY idx_sipose_pengajuan_status (status_pengajuan)
+      )`,
+    ],
+    [
+      'sipose_approval_logs',
+      `CREATE TABLE IF NOT EXISTS sipose_approval_logs (
+        log_id VARCHAR(64) NOT NULL PRIMARY KEY,
+        pengajuan_id VARCHAR(64) NOT NULL DEFAULT '',
+        level_approval VARCHAR(40) NOT NULL DEFAULT '',
+        timestamp_str VARCHAR(40) NOT NULL DEFAULT '',
+        data JSON NOT NULL,
+        KEY idx_sipose_approval_pengajuan (pengajuan_id)
+      )`,
+    ],
+    [
+      'sipose_audit_logs',
+      `CREATE TABLE IF NOT EXISTS sipose_audit_logs (
+        audit_id VARCHAR(64) NOT NULL PRIMARY KEY,
+        user_id VARCHAR(64) NOT NULL DEFAULT '',
+        aktivitas VARCHAR(80) NOT NULL DEFAULT '',
+        timestamp_str VARCHAR(40) NOT NULL DEFAULT '',
+        data JSON NOT NULL,
+        KEY idx_sipose_audit_user (user_id)
+      )`,
+    ],
+  ];
 
-  await conn.query(`
-    CREATE TABLE IF NOT EXISTS sipose_connected_databases (
-      db_id VARCHAR(64) NOT NULL PRIMARY KEY,
-      nama_sistem VARCHAR(160) NOT NULL DEFAULT '',
-      peran VARCHAR(40) NOT NULL DEFAULT 'UTAMA',
-      aktif TINYINT(1) NOT NULL DEFAULT 1,
-      data JSON NOT NULL,
-      updated_at VARCHAR(40) NOT NULL DEFAULT ''
-    )
-  `);
-
-  await conn.query(`
-    CREATE TABLE IF NOT EXISTS sipose_users (
-      user_id VARCHAR(64) NOT NULL PRIMARY KEY,
-      username VARCHAR(120) NOT NULL,
-      email VARCHAR(190) NOT NULL DEFAULT '',
-      role VARCHAR(40) NOT NULL DEFAULT '',
-      unit VARCHAR(24) NOT NULL DEFAULT '',
-      status_aktif VARCHAR(20) NOT NULL DEFAULT 'AKTIF',
-      data JSON NOT NULL,
-      updated_at VARCHAR(40) NOT NULL DEFAULT '',
-      UNIQUE KEY idx_sipose_users_username (username)
-    )
-  `);
-
-  await conn.query(`
-    CREATE TABLE IF NOT EXISTS sipose_rapbs (
-      rapbs_id VARCHAR(64) NOT NULL PRIMARY KEY,
-      tahun_anggaran VARCHAR(24) NOT NULL DEFAULT '',
-      unit VARCHAR(24) NOT NULL DEFAULT '',
-      kode_anggaran VARCHAR(80) NOT NULL DEFAULT '',
-      status_aktif VARCHAR(20) NOT NULL DEFAULT 'AKTIF',
-      data JSON NOT NULL,
-      updated_at VARCHAR(40) NOT NULL DEFAULT '',
-      KEY idx_sipose_rapbs_unit (unit),
-      KEY idx_sipose_rapbs_tahun (tahun_anggaran)
-    )
-  `);
-
-  await conn.query(`
-    CREATE TABLE IF NOT EXISTS sipose_usulan (
-      usulan_id VARCHAR(64) NOT NULL PRIMARY KEY,
-      unit VARCHAR(24) NOT NULL DEFAULT '',
-      pengusul_id VARCHAR(64) NOT NULL DEFAULT '',
-      status_usulan VARCHAR(80) NOT NULL DEFAULT '',
-      data JSON NOT NULL,
-      updated_at VARCHAR(40) NOT NULL DEFAULT '',
-      KEY idx_sipose_usulan_unit (unit),
-      KEY idx_sipose_usulan_status (status_usulan)
-    )
-  `);
-
-  await conn.query(`
-    CREATE TABLE IF NOT EXISTS sipose_pengajuan (
-      pengajuan_id VARCHAR(64) NOT NULL PRIMARY KEY,
-      nomor_pengajuan VARCHAR(80) NOT NULL DEFAULT '',
-      unit VARCHAR(24) NOT NULL DEFAULT '',
-      status_pengajuan VARCHAR(80) NOT NULL DEFAULT '',
-      data JSON NOT NULL,
-      updated_at VARCHAR(40) NOT NULL DEFAULT '',
-      KEY idx_sipose_pengajuan_unit (unit),
-      KEY idx_sipose_pengajuan_status (status_pengajuan)
-    )
-  `);
-
-  await conn.query(`
-    CREATE TABLE IF NOT EXISTS sipose_approval_logs (
-      log_id VARCHAR(64) NOT NULL PRIMARY KEY,
-      pengajuan_id VARCHAR(64) NOT NULL DEFAULT '',
-      level_approval VARCHAR(40) NOT NULL DEFAULT '',
-      timestamp_str VARCHAR(40) NOT NULL DEFAULT '',
-      data JSON NOT NULL,
-      KEY idx_sipose_approval_pengajuan (pengajuan_id)
-    )
-  `);
-
-  await conn.query(`
-    CREATE TABLE IF NOT EXISTS sipose_audit_logs (
-      audit_id VARCHAR(64) NOT NULL PRIMARY KEY,
-      user_id VARCHAR(64) NOT NULL DEFAULT '',
-      aktivitas VARCHAR(80) NOT NULL DEFAULT '',
-      timestamp_str VARCHAR(40) NOT NULL DEFAULT '',
-      data JSON NOT NULL,
-      KEY idx_sipose_audit_user (user_id)
-    )
-  `);
+  for (const [tableName, sql] of ddlStatements) {
+    if (!existing.has(tableName)) {
+      await conn.query(sql);
+    }
+  }
 }
 
 export async function initTidbPool(): Promise<boolean> {
@@ -249,52 +286,62 @@ export async function initTidbPool(): Promise<boolean> {
   }
 
   try {
-    // Attempt creating the target database if the user has privilege.
-    // If the user targets a pre-existing DB or lacks CREATE DATABASE rights, connect directly.
-    let bootstrapConn: mysql.Connection | null = null;
-    try {
-      bootstrapConn = await mysql.createConnection({
-        host: env.host,
-        port: env.port,
-        user: env.user,
-        password: env.password,
-        ssl: buildSslConfig(),
-        connectTimeout: 10000,
-      });
-      await bootstrapConn.query(
-        `CREATE DATABASE IF NOT EXISTS \`${env.database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
-      );
-    } catch {
-      // Ignore if database already exists and user only has database-level grants.
-    } finally {
-      if (bootstrapConn) {
-        await bootstrapConn.end().catch(() => {});
-      }
-    }
-
     if (pool) {
       await pool.end().catch(() => {});
     }
 
-    pool = mysql.createPool({
-      host: env.host,
-      port: env.port,
-      user: env.user,
-      password: env.password,
-      database: env.database,
-      ssl: buildSslConfig(),
-      waitForConnections: true,
-      connectionLimit: 5,
-      maxIdle: 2,
-      idleTimeout: 60000,
-      queueLimit: 20,
-      connectTimeout: 12000,
-      enableKeepAlive: true,
-    });
+    const createPool = () =>
+      mysql.createPool({
+        host: env.host,
+        port: env.port,
+        user: env.user,
+        password: env.password,
+        database: env.database,
+        ssl: buildSslConfig(),
+        waitForConnections: true,
+        connectionLimit: 5,
+        maxIdle: 2,
+        idleTimeout: 60000,
+        queueLimit: 20,
+        connectTimeout: 12000,
+        enableKeepAlive: true,
+      });
 
-    const conn = await pool.getConnection();
+    pool = createPool();
+
+    let conn: PoolConnection;
     try {
-      await conn.ping();
+      conn = await pool.getConnection();
+    } catch (connectErr) {
+      const code = (connectErr as { code?: string })?.code;
+      if (code !== 'ER_BAD_DB_ERROR') {
+        throw connectErr;
+      }
+      // Only create database on first-time setup when database doesn't exist yet.
+      await pool.end().catch(() => {});
+      let bootstrapConn: mysql.Connection | null = null;
+      try {
+        bootstrapConn = await mysql.createConnection({
+          host: env.host,
+          port: env.port,
+          user: env.user,
+          password: env.password,
+          ssl: buildSslConfig(),
+          connectTimeout: 10000,
+        });
+        await bootstrapConn.query(
+          `CREATE DATABASE IF NOT EXISTS \`${env.database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
+        );
+      } finally {
+        if (bootstrapConn) {
+          await bootstrapConn.end().catch(() => {});
+        }
+      }
+      pool = createPool();
+      conn = await pool.getConnection();
+    }
+
+    try {
       await ensureSchema(conn);
     } finally {
       conn.release();
@@ -399,7 +446,7 @@ export async function loadCoreFromTidb(): Promise<{
     usulan.length > 0 ||
     pengajuan.length > 0;
 
-  // Prime digest cache so unchanged collections aren't written right back.
+  // Prime collection and row digest caches so unchanged data isn't written right back.
   if (settings) lastCollectionHashes.settings = hashPayload(settings);
   lastCollectionHashes.connected_databases = hashPayload(connected_databases);
   lastCollectionHashes.users = hashPayload(users);
@@ -407,7 +454,16 @@ export async function loadCoreFromTidb(): Promise<{
   lastCollectionHashes.usulan = hashPayload(usulan);
   lastCollectionHashes.pengajuan = hashPayload(pengajuan);
   lastCollectionHashes.approval_logs = hashPayload(approval_logs);
-  lastCollectionHashes.audit_logs = hashPayload(audit_logs.slice(-MAX_AUDIT_LOGS_SYNC));
+  const trimmedAuditLoaded = audit_logs.slice(-MAX_AUDIT_LOGS_SYNC);
+  lastCollectionHashes.audit_logs = hashPayload(trimmedAuditLoaded);
+
+  seedRowHashes('sipose_connected_databases', connected_databases, (x) => x?.db_id);
+  seedRowHashes('sipose_users', users, (x) => x?.user_id);
+  seedRowHashes('sipose_rapbs', rapbs, (x) => x?.rapbs_id);
+  seedRowHashes('sipose_usulan', usulan, (x) => x?.usulan_id);
+  seedRowHashes('sipose_pengajuan', pengajuan, (x) => x?.pengajuan_id);
+  seedRowHashes('sipose_approval_logs', approval_logs, (x) => x?.log_id);
+  seedRowHashes('sipose_audit_logs', trimmedAuditLoaded, (x) => x?.audit_id);
 
   lastSyncAt = new Date().toISOString();
 
@@ -441,6 +497,79 @@ async function deleteRemovedRows(
   );
 }
 
+async function syncCollectionBatched<T>(
+  conn: PoolConnection,
+  opts: {
+    table: string;
+    pkColumn: string;
+    columns: string[];
+    updateColumns: string[];
+    items: T[];
+    getId: (item: T) => string | undefined;
+    toValues: (item: T) => unknown[];
+    forceAll: boolean;
+  }
+): Promise<{ wrote: boolean; nextMap: Map<string, string> }> {
+  const prevMap = getRowHashMap(opts.table);
+  const nextMap = new Map<string, string>();
+  const changedRows: unknown[][] = [];
+
+  for (const item of opts.items) {
+    const id = opts.getId(item);
+    if (!id) continue;
+    const rowHash = hashPayload(item);
+    nextMap.set(id, rowHash);
+    if (opts.forceAll || prevMap.get(id) !== rowHash) {
+      changedRows.push(opts.toValues(item));
+    }
+  }
+
+  const removedIds: string[] = [];
+  if (prevMap.size > 0) {
+    for (const oldId of prevMap.keys()) {
+      if (!nextMap.has(oldId)) {
+        removedIds.push(oldId);
+      }
+    }
+  }
+
+  let wrote = false;
+
+  // Multi-row batched upsert only for changed/new rows (cuts N round-trips down to ~1)
+  if (changedRows.length > 0) {
+    const BATCH_SIZE = 50;
+    const rowPlaceholder = `(${opts.columns.map(() => '?').join(', ')})`;
+    const colList = opts.columns.map((c) => `\`${c}\``).join(', ');
+    const updateList = opts.updateColumns.map((c) => `\`${c}\` = VALUES(\`${c}\`)`).join(', ');
+    for (let i = 0; i < changedRows.length; i += BATCH_SIZE) {
+      const slice = changedRows.slice(i, i + BATCH_SIZE);
+      const placeholders = slice.map(() => rowPlaceholder).join(', ');
+      const flatParams: unknown[] = [];
+      for (const r of slice) flatParams.push(...r);
+      await conn.query(
+        `INSERT INTO \`${opts.table}\` (${colList}) VALUES ${placeholders} ON DUPLICATE KEY UPDATE ${updateList}`,
+        flatParams
+      );
+    }
+    wrote = true;
+  }
+
+  // Only execute DELETE when rows were actually removed (or forceAll full reconciliation)
+  if (opts.forceAll) {
+    await deleteRemovedRows(conn, opts.table, opts.pkColumn, Array.from(nextMap.keys()));
+    wrote = true;
+  } else if (removedIds.length > 0) {
+    const placeholders = removedIds.map(() => '?').join(',');
+    await conn.query(
+      `DELETE FROM \`${opts.table}\` WHERE \`${opts.pkColumn}\` IN (${placeholders})`,
+      removedIds
+    );
+    wrote = true;
+  }
+
+  return { wrote, nextMap };
+}
+
 export async function syncSnapshotToTidb(
   db: TidbSiposeDatabase,
   forceAll = false
@@ -463,7 +592,23 @@ export async function syncSnapshotToTidb(
     audit_logs: hashPayload(trimmedAudit),
   };
 
+  // Fast exit when nothing changed at all — skip acquiring a TiDB connection completely.
+  if (
+    !forceAll &&
+    hashes.settings === lastCollectionHashes.settings &&
+    hashes.connected_databases === lastCollectionHashes.connected_databases &&
+    hashes.users === lastCollectionHashes.users &&
+    hashes.rapbs === lastCollectionHashes.rapbs &&
+    hashes.usulan === lastCollectionHashes.usulan &&
+    hashes.pengajuan === lastCollectionHashes.pengajuan &&
+    hashes.approval_logs === lastCollectionHashes.approval_logs &&
+    hashes.audit_logs === lastCollectionHashes.audit_logs
+  ) {
+    return { synced: true, writtenTables: [] };
+  }
+
   const writtenTables: string[] = [];
+  const nextRowMaps: Array<[string, Map<string, string>]> = [];
   const conn = await pool.getConnection();
 
   try {
@@ -480,207 +625,167 @@ export async function syncSnapshotToTidb(
     }
 
     if (forceAll || hashes.connected_databases !== lastCollectionHashes.connected_databases) {
-      const keepIds: string[] = [];
-      for (const item of db.connected_databases) {
-        if (!item?.db_id) continue;
-        keepIds.push(item.db_id);
-        await conn.execute(
-          `INSERT INTO sipose_connected_databases (db_id, nama_sistem, peran, aktif, data, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE
-             nama_sistem = VALUES(nama_sistem),
-             peran = VALUES(peran),
-             aktif = VALUES(aktif),
-             data = VALUES(data),
-             updated_at = VALUES(updated_at)`,
-          [
-            item.db_id,
-            item.nama_sistem || '',
-            item.peran || 'UTAMA',
-            item.aktif ? 1 : 0,
-            JSON.stringify(item),
-            nowIso,
-          ]
-        );
-      }
-      await deleteRemovedRows(conn, 'sipose_connected_databases', 'db_id', keepIds);
-      writtenTables.push('sipose_connected_databases');
+      const res = await syncCollectionBatched(conn, {
+        table: 'sipose_connected_databases',
+        pkColumn: 'db_id',
+        columns: ['db_id', 'nama_sistem', 'peran', 'aktif', 'data', 'updated_at'],
+        updateColumns: ['nama_sistem', 'peran', 'aktif', 'data', 'updated_at'],
+        items: db.connected_databases,
+        getId: (item) => item?.db_id,
+        toValues: (item) => [
+          item.db_id,
+          item.nama_sistem || '',
+          item.peran || 'UTAMA',
+          item.aktif ? 1 : 0,
+          JSON.stringify(item),
+          nowIso,
+        ],
+        forceAll,
+      });
+      nextRowMaps.push(['sipose_connected_databases', res.nextMap]);
+      if (res.wrote) writtenTables.push('sipose_connected_databases');
     }
 
     if (forceAll || hashes.users !== lastCollectionHashes.users) {
-      const keepIds: string[] = [];
-      for (const item of db.users) {
-        if (!item?.user_id) continue;
-        keepIds.push(item.user_id);
-        await conn.execute(
-          `INSERT INTO sipose_users (user_id, username, email, role, unit, status_aktif, data, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE
-             username = VALUES(username),
-             email = VALUES(email),
-             role = VALUES(role),
-             unit = VALUES(unit),
-             status_aktif = VALUES(status_aktif),
-             data = VALUES(data),
-             updated_at = VALUES(updated_at)`,
-          [
-            item.user_id,
-            item.username || item.user_id,
-            item.email || '',
-            item.role || '',
-            item.unit || '',
-            item.status_aktif || 'AKTIF',
-            JSON.stringify(item),
-            item.updated_at || nowIso,
-          ]
-        );
-      }
-      await deleteRemovedRows(conn, 'sipose_users', 'user_id', keepIds);
-      writtenTables.push('sipose_users');
+      const res = await syncCollectionBatched(conn, {
+        table: 'sipose_users',
+        pkColumn: 'user_id',
+        columns: ['user_id', 'username', 'email', 'role', 'unit', 'status_aktif', 'data', 'updated_at'],
+        updateColumns: ['username', 'email', 'role', 'unit', 'status_aktif', 'data', 'updated_at'],
+        items: db.users,
+        getId: (item) => item?.user_id,
+        toValues: (item) => [
+          item.user_id,
+          item.username || item.user_id,
+          item.email || '',
+          item.role || '',
+          item.unit || '',
+          item.status_aktif || 'AKTIF',
+          JSON.stringify(item),
+          item.updated_at || nowIso,
+        ],
+        forceAll,
+      });
+      nextRowMaps.push(['sipose_users', res.nextMap]);
+      if (res.wrote) writtenTables.push('sipose_users');
     }
 
     if (forceAll || hashes.rapbs !== lastCollectionHashes.rapbs) {
-      const keepIds: string[] = [];
-      for (const item of db.rapbs) {
-        if (!item?.rapbs_id) continue;
-        keepIds.push(item.rapbs_id);
-        await conn.execute(
-          `INSERT INTO sipose_rapbs (rapbs_id, tahun_anggaran, unit, kode_anggaran, status_aktif, data, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE
-             tahun_anggaran = VALUES(tahun_anggaran),
-             unit = VALUES(unit),
-             kode_anggaran = VALUES(kode_anggaran),
-             status_aktif = VALUES(status_aktif),
-             data = VALUES(data),
-             updated_at = VALUES(updated_at)`,
-          [
-            item.rapbs_id,
-            item.tahun_anggaran || '',
-            item.unit || '',
-            item.kode_anggaran || '',
-            item.status_aktif || 'AKTIF',
-            JSON.stringify(item),
-            item.updated_at || nowIso,
-          ]
-        );
-      }
-      await deleteRemovedRows(conn, 'sipose_rapbs', 'rapbs_id', keepIds);
-      writtenTables.push('sipose_rapbs');
+      const res = await syncCollectionBatched(conn, {
+        table: 'sipose_rapbs',
+        pkColumn: 'rapbs_id',
+        columns: ['rapbs_id', 'tahun_anggaran', 'unit', 'kode_anggaran', 'status_aktif', 'data', 'updated_at'],
+        updateColumns: ['tahun_anggaran', 'unit', 'kode_anggaran', 'status_aktif', 'data', 'updated_at'],
+        items: db.rapbs,
+        getId: (item) => item?.rapbs_id,
+        toValues: (item) => [
+          item.rapbs_id,
+          item.tahun_anggaran || '',
+          item.unit || '',
+          item.kode_anggaran || '',
+          item.status_aktif || 'AKTIF',
+          JSON.stringify(item),
+          item.updated_at || nowIso,
+        ],
+        forceAll,
+      });
+      nextRowMaps.push(['sipose_rapbs', res.nextMap]);
+      if (res.wrote) writtenTables.push('sipose_rapbs');
     }
 
     if (forceAll || hashes.usulan !== lastCollectionHashes.usulan) {
-      const keepIds: string[] = [];
-      for (const item of db.usulan) {
-        if (!item?.usulan_id) continue;
-        keepIds.push(item.usulan_id);
-        await conn.execute(
-          `INSERT INTO sipose_usulan (usulan_id, unit, pengusul_id, status_usulan, data, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE
-             unit = VALUES(unit),
-             pengusul_id = VALUES(pengusul_id),
-             status_usulan = VALUES(status_usulan),
-             data = VALUES(data),
-             updated_at = VALUES(updated_at)`,
-          [
-            item.usulan_id,
-            item.unit || '',
-            item.pengusul_id || '',
-            item.status_usulan || '',
-            JSON.stringify(item),
-            item.created_at || nowIso,
-          ]
-        );
-      }
-      await deleteRemovedRows(conn, 'sipose_usulan', 'usulan_id', keepIds);
-      writtenTables.push('sipose_usulan');
+      const res = await syncCollectionBatched(conn, {
+        table: 'sipose_usulan',
+        pkColumn: 'usulan_id',
+        columns: ['usulan_id', 'unit', 'pengusul_id', 'status_usulan', 'data', 'updated_at'],
+        updateColumns: ['unit', 'pengusul_id', 'status_usulan', 'data', 'updated_at'],
+        items: db.usulan,
+        getId: (item) => item?.usulan_id,
+        toValues: (item) => [
+          item.usulan_id,
+          item.unit || '',
+          item.pengusul_id || '',
+          item.status_usulan || '',
+          JSON.stringify(item),
+          item.created_at || nowIso,
+        ],
+        forceAll,
+      });
+      nextRowMaps.push(['sipose_usulan', res.nextMap]);
+      if (res.wrote) writtenTables.push('sipose_usulan');
     }
 
     if (forceAll || hashes.pengajuan !== lastCollectionHashes.pengajuan) {
-      const keepIds: string[] = [];
-      for (const item of db.pengajuan) {
-        if (!item?.pengajuan_id) continue;
-        keepIds.push(item.pengajuan_id);
+      const res = await syncCollectionBatched(conn, {
+        table: 'sipose_pengajuan',
+        pkColumn: 'pengajuan_id',
+        columns: ['pengajuan_id', 'nomor_pengajuan', 'unit', 'status_pengajuan', 'data', 'updated_at'],
+        updateColumns: ['nomor_pengajuan', 'unit', 'status_pengajuan', 'data', 'updated_at'],
+        items: db.pengajuan,
+        getId: (item) => item?.pengajuan_id,
         // Only store metadata references (e.g. Google Drive IDs/URLs) in lampiran, never binary blobs.
-        await conn.execute(
-          `INSERT INTO sipose_pengajuan (pengajuan_id, nomor_pengajuan, unit, status_pengajuan, data, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE
-             nomor_pengajuan = VALUES(nomor_pengajuan),
-             unit = VALUES(unit),
-             status_pengajuan = VALUES(status_pengajuan),
-             data = VALUES(data),
-             updated_at = VALUES(updated_at)`,
-          [
-            item.pengajuan_id,
-            item.nomor_pengajuan || '',
-            item.unit || '',
-            item.status_pengajuan || '',
-            JSON.stringify(item),
-            item.tanggal_pengajuan || nowIso,
-          ]
-        );
-      }
-      await deleteRemovedRows(conn, 'sipose_pengajuan', 'pengajuan_id', keepIds);
-      writtenTables.push('sipose_pengajuan');
+        toValues: (item) => [
+          item.pengajuan_id,
+          item.nomor_pengajuan || '',
+          item.unit || '',
+          item.status_pengajuan || '',
+          JSON.stringify(item),
+          item.tanggal_pengajuan || nowIso,
+        ],
+        forceAll,
+      });
+      nextRowMaps.push(['sipose_pengajuan', res.nextMap]);
+      if (res.wrote) writtenTables.push('sipose_pengajuan');
     }
 
     if (forceAll || hashes.approval_logs !== lastCollectionHashes.approval_logs) {
-      const keepIds: string[] = [];
-      for (const item of db.approval_logs) {
-        if (!item?.log_id) continue;
-        keepIds.push(item.log_id);
-        await conn.execute(
-          `INSERT INTO sipose_approval_logs (log_id, pengajuan_id, level_approval, timestamp_str, data)
-           VALUES (?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE
-             pengajuan_id = VALUES(pengajuan_id),
-             level_approval = VALUES(level_approval),
-             timestamp_str = VALUES(timestamp_str),
-             data = VALUES(data)`,
-          [
-            item.log_id,
-            item.pengajuan_id || '',
-            item.level_approval || '',
-            item.timestamp || '',
-            JSON.stringify(item),
-          ]
-        );
-      }
-      await deleteRemovedRows(conn, 'sipose_approval_logs', 'log_id', keepIds);
-      writtenTables.push('sipose_approval_logs');
+      const res = await syncCollectionBatched(conn, {
+        table: 'sipose_approval_logs',
+        pkColumn: 'log_id',
+        columns: ['log_id', 'pengajuan_id', 'level_approval', 'timestamp_str', 'data'],
+        updateColumns: ['pengajuan_id', 'level_approval', 'timestamp_str', 'data'],
+        items: db.approval_logs,
+        getId: (item) => item?.log_id,
+        toValues: (item) => [
+          item.log_id,
+          item.pengajuan_id || '',
+          item.level_approval || '',
+          item.timestamp || '',
+          JSON.stringify(item),
+        ],
+        forceAll,
+      });
+      nextRowMaps.push(['sipose_approval_logs', res.nextMap]);
+      if (res.wrote) writtenTables.push('sipose_approval_logs');
     }
 
     if (forceAll || hashes.audit_logs !== lastCollectionHashes.audit_logs) {
-      const keepIds: string[] = [];
-      for (const item of trimmedAudit) {
-        if (!item?.audit_id) continue;
-        keepIds.push(item.audit_id);
-        await conn.execute(
-          `INSERT INTO sipose_audit_logs (audit_id, user_id, aktivitas, timestamp_str, data)
-           VALUES (?, ?, ?, ?, ?)
-           ON DUPLICATE KEY UPDATE
-             user_id = VALUES(user_id),
-             aktivitas = VALUES(aktivitas),
-             timestamp_str = VALUES(timestamp_str),
-             data = VALUES(data)`,
-          [
-            item.audit_id,
-            item.user_id || '',
-            item.aktivitas || '',
-            item.timestamp || '',
-            JSON.stringify(item),
-          ]
-        );
-      }
-      await deleteRemovedRows(conn, 'sipose_audit_logs', 'audit_id', keepIds);
-      writtenTables.push('sipose_audit_logs');
+      const res = await syncCollectionBatched(conn, {
+        table: 'sipose_audit_logs',
+        pkColumn: 'audit_id',
+        columns: ['audit_id', 'user_id', 'aktivitas', 'timestamp_str', 'data'],
+        updateColumns: ['user_id', 'aktivitas', 'timestamp_str', 'data'],
+        items: trimmedAudit,
+        getId: (item) => item?.audit_id,
+        toValues: (item) => [
+          item.audit_id,
+          item.user_id || '',
+          item.aktivitas || '',
+          item.timestamp || '',
+          JSON.stringify(item),
+        ],
+        forceAll,
+      });
+      nextRowMaps.push(['sipose_audit_logs', res.nextMap]);
+      if (res.wrote) writtenTables.push('sipose_audit_logs');
     }
 
     await conn.commit();
 
     Object.assign(lastCollectionHashes, hashes);
+    for (const [table, map] of nextRowMaps) {
+      lastRowHashes[table] = map;
+    }
     lastSyncAt = nowIso;
     lastError = '';
     return { synced: true, writtenTables };

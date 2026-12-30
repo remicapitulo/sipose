@@ -313,11 +313,12 @@ function getEnvGasSecret(): string {
 let lastGasPullAt = 0;
 let lastRujukanPullAt = 0;
 let lastTidbRefreshAt = 0;
-const GAS_PULL_COOLDOWN_MS = 15_000;
-const TIDB_REFRESH_COOLDOWN_MS = 8_000;
+const GAS_PULL_COOLDOWN_MS = 30_000;
+const TIDB_REFRESH_COOLDOWN_MS = 30_000;
 let memoryDbCache: SiposeDatabase | null = null;
 let storageInitialized = false;
 let storageInitPromise: Promise<void> | null = null;
+let activeTidbRefreshPromise: Promise<boolean> | null = null;
 
 function readLocalDbFile(): SiposeDatabase {
   const envGasUrl = getEnvGasUrl();
@@ -2041,33 +2042,47 @@ async function saveBase64Attachments(
 
 async function hydrateCoreFromTidb(): Promise<boolean> {
   if (!isTidbConnected()) return false;
-  const localSeed = readLocalDbFile();
-  const core = await loadCoreFromTidb();
-  if (!core.hasData) return false;
-  memoryDbCache = {
-    settings: {
-      ...localSeed.settings,
-      ...(core.settings || {}),
-    },
-    connected_databases:
-      core.connected_databases.length > 0
-        ? core.connected_databases
-        : localSeed.connected_databases,
-    // Rujukan Eksternal stays exclusively linked to Google Spreadsheet (USULAN_GURU)
-    external_referrals: memoryDbCache?.external_referrals?.length
-      ? memoryDbCache.external_referrals
-      : localSeed.external_referrals,
-    users: core.users,
-    rapbs: core.rapbs,
-    usulan: core.usulan,
-    pengajuan: core.pengajuan,
-    approval_logs: core.approval_logs,
-    audit_logs: core.audit_logs,
-  };
-  recalculateAllRapbs(memoryDbCache);
-  fs.writeFileSync(DB_PATH, JSON.stringify(memoryDbCache, null, 2), 'utf8');
-  lastTidbRefreshAt = Date.now();
-  return true;
+  if (activeTidbRefreshPromise) {
+    return activeTidbRefreshPromise;
+  }
+
+  activeTidbRefreshPromise = (async () => {
+    const localSeed = readLocalDbFile();
+    const core = await loadCoreFromTidb();
+    if (!core.hasData) return false;
+    memoryDbCache = {
+      settings: {
+        ...localSeed.settings,
+        ...(core.settings || {}),
+      },
+      connected_databases:
+        core.connected_databases.length > 0
+          ? core.connected_databases
+          : localSeed.connected_databases,
+      // Rujukan Eksternal stays exclusively linked to Google Spreadsheet (USULAN_GURU)
+      external_referrals: memoryDbCache?.external_referrals?.length
+        ? memoryDbCache.external_referrals
+        : localSeed.external_referrals,
+      users: core.users,
+      rapbs: core.rapbs,
+      usulan: core.usulan,
+      pengajuan: core.pengajuan,
+      approval_logs: core.approval_logs,
+      audit_logs: core.audit_logs,
+    };
+    recalculateAllRapbs(memoryDbCache);
+    try {
+      fs.writeFileSync(DB_PATH, JSON.stringify(memoryDbCache, null, 2), 'utf8');
+    } catch {
+      // Ignore ephemeral cache write failures
+    }
+    lastTidbRefreshAt = Date.now();
+    return true;
+  })().finally(() => {
+    activeTidbRefreshPromise = null;
+  });
+
+  return activeTidbRefreshPromise;
 }
 
 async function ensureStorageInitialized(): Promise<void> {
@@ -2082,7 +2097,10 @@ async function ensureStorageInitialized(): Promise<void> {
     if (tidbReady) {
       const hydrated = await hydrateCoreFromTidb();
       if (hydrated) {
-        await refreshUsulanGuruFromSpreadsheet(true).catch(() => {});
+        // Non-blocking background refresh so cold start never stalls waiting on Google Spreadsheet.
+        if (!IS_SERVERLESS) {
+          void refreshUsulanGuruFromSpreadsheet(true).catch(() => {});
+        }
         console.log(
           'SIPOSE storage mode: TiDB Cloud (core) + Google Spreadsheet (USULAN_GURU) + Google Drive (files)'
         );
@@ -2167,7 +2185,9 @@ export async function createSiposeApiApp(
 
   // --- AUTH ROUTES ---
   app.get('/api/auth/status', async (_req, res) => {
-    await pullFromGasBridge(false);
+    if (!isTidbConnected()) {
+      await pullFromGasBridge(false);
+    }
     const db = loadDb();
     res.json({
       initialized: db.users.length > 0,
@@ -2233,7 +2253,9 @@ export async function createSiposeApiApp(
       return;
     }
 
-    await pullFromGasBridge(false);
+    if (!isTidbConnected()) {
+      await pullFromGasBridge(false);
+    }
     const db = loadDb();
     const cleanUser = username.trim().toLowerCase();
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
@@ -2288,12 +2310,8 @@ export async function createSiposeApiApp(
     res.json({ success: true, user: req.authUser });
   });
 
-  // --- DASHBOARD ---
-  app.get('/api/dashboard', requireAuth, (req: AuthedRequest, res) => {
-    const db = loadDb();
-    const user = req.authUser!;
+  function buildDashboardPayload(db: SiposeDatabase, user: UserPublic) {
     const isGlobal = user.role === 'Yayasan' || user.role === 'Super Admin';
-
     const scopedPengajuan = isGlobal
       ? db.pengajuan
       : db.pengajuan.filter((p) => p.unit === user.unit);
@@ -2338,18 +2356,60 @@ export async function createSiposeApiApp(
       };
     });
 
+    return {
+      summary,
+      sumberDana: {
+        bos: { pagu: bosPagu, terpakai: bosTerpakai, sisa: bosPagu - bosTerpakai },
+        kas: { pagu: kasPagu, terpakai: kasTerpakai, sisa: kasPagu - kasTerpakai },
+      },
+      unitSummary,
+      recentPengajuan: [...scopedPengajuan].reverse().slice(0, 6),
+      settings: db.settings,
+    };
+  }
+
+  // --- SINGLE-REQUEST BOOTSTRAP (cuts 7 parallel Netlify cold starts down to 1) ---
+  app.get('/api/bootstrap', requireAuth, (req: AuthedRequest, res) => {
+    const db = loadDb();
+    const user = req.authUser!;
+    const isGlobal = user.role === 'Yayasan' || user.role === 'Super Admin';
+    const usulan = isGlobal ? db.usulan : db.usulan.filter((u) => u.unit === user.unit);
+    const pengajuan = isGlobal ? db.pengajuan : db.pengajuan.filter((p) => p.unit === user.unit);
+    const rapbs = isGlobal ? db.rapbs : db.rapbs.filter((r) => r.unit === user.unit);
+    const rujukanRaw = isGlobal
+      ? db.external_referrals
+      : db.external_referrals.filter((r) => r.db_id === 'DB-UTAMA' || r.unit === user.unit);
+    const rujukan = [...rujukanRaw].sort(
+      (a, b) => parseReferralTimestampMs(b.tanggal) - parseReferralTimestampMs(a.tanggal)
+    );
+
     res.json({
       success: true,
       data: {
-        summary,
-        sumberDana: {
-          bos: { pagu: bosPagu, terpakai: bosTerpakai, sisa: bosPagu - bosTerpakai },
-          kas: { pagu: kasPagu, terpakai: kasTerpakai, sisa: kasPagu - kasTerpakai },
+        user,
+        brandSettings: {
+          nama_sekolah: db.settings.nama_sekolah,
+          nama_yayasan: db.settings.nama_yayasan,
+          tahun_ajaran: db.settings.tahun_ajaran,
         },
-        unitSummary,
-        recentPengajuan: [...scopedPengajuan].reverse().slice(0, 6),
-        settings: db.settings,
+        dashboard: buildDashboardPayload(db, user),
+        usulan: [...usulan].reverse(),
+        pengajuan: [...pengajuan].reverse(),
+        rapbs,
+        databases: db.connected_databases,
+        rujukan,
+        users: user.role === 'Super Admin' ? db.users.map(toPublicUser) : [],
       },
+    });
+  });
+
+  // --- DASHBOARD ---
+  app.get('/api/dashboard', requireAuth, (req: AuthedRequest, res) => {
+    const db = loadDb();
+    const user = req.authUser!;
+    res.json({
+      success: true,
+      data: buildDashboardPayload(db, user),
     });
   });
 

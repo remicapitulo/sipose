@@ -139,67 +139,180 @@ export default function App() {
     writeStoredView(view);
   }, []);
 
+  const refreshRujukanInBackground = useCallback((activeToken: string) => {
+    void apiRequest<{ success: boolean; data: ExternalReferralItem[] }>('/api/rujukan', {
+      token: activeToken,
+    })
+      .then((res) => {
+        if (Array.isArray(res.data)) {
+          setExternalReferrals(res.data);
+        }
+      })
+      .catch(() => {
+        // Silent background refresh — keep cached rujukan if Spreadsheet is temporarily slow
+      });
+  }, []);
+
+  const applyBootstrapPayload = useCallback(
+    (payload: {
+      user?: UserPublic;
+      brandSettings?: { nama_sekolah?: string; nama_yayasan?: string; tahun_ajaran?: string };
+      dashboard: DashboardResponse;
+      usulan: UsulanItem[];
+      pengajuan: PengajuanItem[];
+      rapbs: RapbsItem[];
+      databases: ConnectedDatabase[];
+      rujukan?: ExternalReferralItem[];
+      users?: UserPublic[];
+    }) => {
+      if (payload.brandSettings) {
+        setBrandSettings(payload.brandSettings);
+      }
+      setDashboard(payload.dashboard);
+      if (payload.dashboard.settings.gas_webapp_url) {
+        setPendingSheetSync(false);
+      }
+      setUsulanList(payload.usulan);
+      setPengajuanList(payload.pengajuan);
+      setRapbsList(payload.rapbs);
+      setConnectedDatabases(payload.databases);
+      if (Array.isArray(payload.rujukan)) {
+        setExternalReferrals(payload.rujukan);
+      }
+      setUsersList(Array.isArray(payload.users) ? payload.users : []);
+    },
+    []
+  );
+
   const loadAllData = useCallback(
     async (activeToken: string, activeUser: UserPublic) => {
       setLoadingData(true);
       try {
-        const [dashRes, uslRes, pgRes, rapbsRes, dbRes, rujukanRes] = await Promise.all([
-          apiRequest<{ success: boolean; data: DashboardResponse }>('/api/dashboard', {
-            token: activeToken,
-          }),
-          apiRequest<{ success: boolean; data: UsulanItem[] }>('/api/usulan', {
-            token: activeToken,
-          }),
-          apiRequest<{ success: boolean; data: PengajuanItem[] }>('/api/pengajuan', {
-            token: activeToken,
-          }),
-          apiRequest<{ success: boolean; data: RapbsItem[] }>('/api/rapbs', {
-            token: activeToken,
-          }),
-          apiRequest<{ success: boolean; data: ConnectedDatabase[] }>('/api/databases', {
-            token: activeToken,
-          }),
-          apiRequest<{ success: boolean; data: ExternalReferralItem[] }>('/api/rujukan', {
-            token: activeToken,
-          }),
-        ]);
-        setDashboard(dashRes.data);
-        if (dashRes.data.settings.gas_webapp_url) {
-          setPendingSheetSync(false);
-        }
-        setUsulanList(uslRes.data);
-        setPengajuanList(pgRes.data);
-        setRapbsList(rapbsRes.data);
-        setConnectedDatabases(dbRes.data);
-        setExternalReferrals(rujukanRes.data);
+        // Single-request bootstrap avoids spinning up 7 parallel serverless containers & TLS handshakes.
+        const bootRes = await apiRequest<{
+          success: boolean;
+          data: {
+            user: UserPublic;
+            brandSettings: { nama_sekolah?: string; nama_yayasan?: string; tahun_ajaran?: string };
+            dashboard: DashboardResponse;
+            usulan: UsulanItem[];
+            pengajuan: PengajuanItem[];
+            rapbs: RapbsItem[];
+            databases: ConnectedDatabase[];
+            rujukan: ExternalReferralItem[];
+            users: UserPublic[];
+          };
+        }>('/api/bootstrap', { token: activeToken });
 
-        if (activeUser.role === 'Super Admin') {
-          const usrRes = await apiRequest<{ success: boolean; data: UserPublic[] }>('/api/users', {
-            token: activeToken,
-          });
-          setUsersList(usrRes.data);
-        } else {
-          setUsersList([]);
-        }
+        applyBootstrapPayload(bootRes.data);
+        setLoadingData(false);
+
+        // Refresh Rujukan Eksternal (Google Spreadsheet USULAN_GURU) asynchronously without blocking UI.
+        refreshRujukanInBackground(activeToken);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Gagal memuat data SIPOSE.';
-        if (/sesi login telah berakhir|sesi tidak ditemukan/i.test(msg)) {
+        const msg = err instanceof Error ? err.message : '';
+        if (/sesi login telah berakhir|sesi tidak ditemukan|sesi tidak valid|token sesi/i.test(msg)) {
           clearStoredSession();
           setToken(null);
           setUser(null);
+          setLoadingData(false);
+          notify('error', msg);
+          return;
         }
-        notify('error', msg);
-      } finally {
-        setLoadingData(false);
+        // Fallback to parallel endpoints if running against an older backend without /api/bootstrap.
+        try {
+          const requests = [
+            apiRequest<{ success: boolean; data: DashboardResponse }>('/api/dashboard', {
+              token: activeToken,
+            }),
+            apiRequest<{ success: boolean; data: UsulanItem[] }>('/api/usulan', {
+              token: activeToken,
+            }),
+            apiRequest<{ success: boolean; data: PengajuanItem[] }>('/api/pengajuan', {
+              token: activeToken,
+            }),
+            apiRequest<{ success: boolean; data: RapbsItem[] }>('/api/rapbs', {
+              token: activeToken,
+            }),
+            apiRequest<{ success: boolean; data: ConnectedDatabase[] }>('/api/databases', {
+              token: activeToken,
+            }),
+            activeUser.role === 'Super Admin'
+              ? apiRequest<{ success: boolean; data: UserPublic[] }>('/api/users', {
+                  token: activeToken,
+                })
+              : Promise.resolve({ success: true, data: [] as UserPublic[] }),
+          ] as const;
+
+          const [dashRes, uslRes, pgRes, rapbsRes, dbRes, usrRes] = await Promise.all(requests);
+          applyBootstrapPayload({
+            dashboard: dashRes.data,
+            usulan: uslRes.data,
+            pengajuan: pgRes.data,
+            rapbs: rapbsRes.data,
+            databases: dbRes.data,
+            users: usrRes.data,
+          });
+          setLoadingData(false);
+          refreshRujukanInBackground(activeToken);
+        } catch (fallbackErr) {
+          const fbMsg = fallbackErr instanceof Error ? fallbackErr.message : 'Gagal memuat data SIPOSE.';
+          if (/sesi login telah berakhir|sesi tidak ditemukan|sesi tidak valid|token sesi/i.test(fbMsg)) {
+            clearStoredSession();
+            setToken(null);
+            setUser(null);
+          }
+          notify('error', fbMsg);
+          setLoadingData(false);
+        }
       }
     },
-    [notify]
+    [applyBootstrapPayload, refreshRujukanInBackground, notify]
   );
 
   useEffect(() => {
     let active = true;
     async function bootstrapSession() {
       const saved = readStoredSession();
+
+      // Fast path for returning users: verify session + load ALL core TiDB data in ONE single request.
+      if (saved?.token) {
+        setLoadingData(true);
+        try {
+          const bootRes = await apiRequest<{
+            success: boolean;
+            data: {
+              user: UserPublic;
+              brandSettings: { nama_sekolah?: string; nama_yayasan?: string; tahun_ajaran?: string };
+              dashboard: DashboardResponse;
+              usulan: UsulanItem[];
+              pengajuan: PengajuanItem[];
+              rapbs: RapbsItem[];
+              databases: ConnectedDatabase[];
+              rujukan: ExternalReferralItem[];
+              users: UserPublic[];
+            };
+          }>('/api/bootstrap', { token: saved.token });
+          if (!active) return;
+
+          const restoredView = readStoredView();
+          setToken(saved.token);
+          setUser(bootRes.data.user);
+          writeStoredSession(saved.token, bootRes.data.user);
+          setActiveView(restoredView);
+          applyBootstrapPayload(bootRes.data);
+          setAuthInitialized(true);
+          setLoadingData(false);
+
+          // Non-blocking refresh of Google Spreadsheet USULAN_GURU
+          refreshRujukanInBackground(saved.token);
+          return;
+        } catch {
+          clearStoredSession();
+          if (active) setLoadingData(false);
+        }
+      }
+
       try {
         const statusRes = await apiRequest<{
           initialized: boolean;
@@ -213,25 +326,6 @@ export default function App() {
           nama_yayasan: statusRes.nama_yayasan,
           tahun_ajaran: statusRes.tahun_ajaran,
         });
-
-        if (saved?.token) {
-          try {
-            const meRes = await apiRequest<{ success: boolean; user: UserPublic }>('/api/auth/me', {
-              token: saved.token,
-            });
-            if (!active) return;
-            const restoredView = readStoredView();
-            setToken(saved.token);
-            setUser(meRes.user);
-            writeStoredSession(saved.token, meRes.user);
-            setActiveView(restoredView);
-            setAuthInitialized(true);
-            loadAllData(saved.token, meRes.user);
-            return;
-          } catch {
-            clearStoredSession();
-          }
-        }
         setAuthInitialized(statusRes.initialized);
       } catch {
         if (!active) return;
@@ -242,7 +336,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [loadAllData]);
+  }, [applyBootstrapPayload, refreshRujukanInBackground]);
 
   function handleAuthenticated(newToken: string, newUser: UserPublic) {
     writeStoredSession(newToken, newUser);
