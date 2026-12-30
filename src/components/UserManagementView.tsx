@@ -1,5 +1,5 @@
 import { FormEvent, useMemo, useState } from 'react';
-import { CloudUpload, Edit3, Plus, Search, UserCheck, UserX, Users } from 'lucide-react';
+import { CloudUpload, Edit3, Plus, Search, Trash2, UserCheck, UserX, Users } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import type { SchoolUnit, UserPublic, UserRole } from '../types/sipose';
 import { Modal } from './Modal';
@@ -31,6 +31,8 @@ export function UserManagementView({
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<UserPublic | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<UserPublic | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const [nama, setNama] = useState('');
   const [email, setEmail] = useState('');
@@ -135,6 +137,32 @@ export function UserManagementView({
     }
   }
 
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      const res = await apiRequest<{ success: boolean; message: string }>(
+        `/api/users/${encodeURIComponent(deleteTarget.user_id)}`,
+        {
+          method: 'DELETE',
+          token,
+        }
+      );
+      onNotify(
+        'success',
+        hasAutoGasSync
+          ? res.message
+          : `${res.message} Gunakan tombol "Kirim ke Sheets" jika ingin memperbarui Google Spreadsheet sekarang.`
+      );
+      setDeleteTarget(null);
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Gagal menghapus user.');
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <PageBanner
@@ -234,13 +262,23 @@ export function UserManagementView({
                       Edit
                     </button>
                     {u.user_id !== currentUser.user_id && (
-                      <button
-                        type="button"
-                        onClick={() => toggleStatus(u)}
-                        className="inline-flex items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                      >
-                        {u.status_aktif === 'AKTIF' ? 'Nonaktifkan' : 'Aktifkan'}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => toggleStatus(u)}
+                          className="inline-flex items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          {u.status_aktif === 'AKTIF' ? 'Nonaktifkan' : 'Aktifkan'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(u)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Hapus
+                        </button>
+                      </>
                     )}
                   </td>
                 </tr>
@@ -374,6 +412,55 @@ export function UserManagementView({
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Modal Konfirmasi Hapus User */}
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
+        title="Hapus Akun User"
+        subtitle={
+          deleteTarget
+            ? `${deleteTarget.nama} (@${deleteTarget.username})`
+            : undefined
+        }
+      >
+        {deleteTarget && (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-rose-200 bg-rose-50/70 p-4 text-sm text-rose-900 space-y-1.5">
+              <p className="font-semibold">
+                Yakin ingin menghapus akun{' '}
+                <span className="font-mono">{deleteTarget.username}</span>?
+              </p>
+              <p className="text-xs text-rose-800/90 leading-relaxed">
+                Akun ini ({deleteTarget.role} · Unit {deleteTarget.unit}) akan langsung kehilangan
+                akses masuk ke SIPOSE dan dihapus permanen dari daftar pengguna. Riwayat pengajuan
+                dan persetujuan lama tetap tersimpan.
+              </p>
+            </div>
+            <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>{deleting ? 'Menghapus...' : 'Ya, Hapus User'}</span>
+              </button>
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );

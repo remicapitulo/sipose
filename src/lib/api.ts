@@ -1,4 +1,4 @@
-import type { PengajuanItem } from '../types/sipose';
+import type { LampiranFile, PengajuanItem } from '../types/sipose';
 import {
   downloadFileViaGas,
   isLikelyStaticHost,
@@ -117,6 +117,128 @@ export function formatDisplayDate(
 
   const timePart = `${String(parsed.hour).padStart(2, '0')}:${String(parsed.minute).padStart(2, '0')}`;
   return showWib ? `${datePart}, ${timePart} WIB` : `${datePart}, ${timePart}`;
+}
+
+export function sortApprovalLogsDesc<
+  T extends {
+    log_id: string;
+    timestamp: string;
+    aksi?: string;
+    status_sebelum?: string;
+    status_sesudah?: string;
+  }
+>(logs: T[]): T[] {
+  if (logs.length <= 1) return [...logs];
+
+  // 1. Group logs by parsed timestamp (ms). Entries without a valid date go last.
+  const enriched = logs.map((item, idx) => ({
+    item,
+    idx,
+    tsMs: parseSiposeDate(item.timestamp)?.tsMs ?? Number.NEGATIVE_INFINITY,
+  }));
+
+  const groups = new Map<number, typeof enriched>();
+  for (const entry of enriched) {
+    const bucket = groups.get(entry.tsMs);
+    if (bucket) {
+      bucket.push(entry);
+    } else {
+      groups.set(entry.tsMs, [entry]);
+    }
+  }
+
+  const actionTieWeight = (aksi: string | undefined): number => {
+    const a = String(aksi || '').toUpperCase();
+    if (a.includes('EMAIL_YAYASAN_')) return 3;
+    if (a === 'BALASAN_EMAIL_MASUK') return 4;
+    if (a === 'ESKALASI_YAYASAN') return 2;
+    return 1;
+  };
+
+  // Order each same-timestamp bucket oldest -> newest via status_sebelum/status_sesudah chain,
+  // then reverse so newest is first.
+  const orderBucketDesc = (bucket: typeof enriched): typeof enriched => {
+    if (bucket.length <= 1) return bucket;
+
+    const remaining = [...bucket];
+    const chain: typeof enriched = [];
+
+    // Prefer starting from an item whose status_sebelum isn't produced by another item in the bucket
+    const producedStatuses = new Set<string>();
+    for (const e of remaining) {
+      const sBefore = String(e.item.status_sebelum || '').trim();
+      const sAfter = String(e.item.status_sesudah || '').trim();
+      if (sAfter && sAfter !== sBefore) producedStatuses.add(sAfter);
+    }
+
+    // Separate self-loop side effects (like EMAIL_YAYASAN_TERKIRIM where status doesn't change)
+    const transitions = remaining.filter((e) => {
+      const sBefore = String(e.item.status_sebelum || '').trim();
+      const sAfter = String(e.item.status_sesudah || '').trim();
+      return !sAfter || sBefore !== sAfter;
+    });
+    const sideEffects = remaining.filter((e) => {
+      const sBefore = String(e.item.status_sebelum || '').trim();
+      const sAfter = String(e.item.status_sesudah || '').trim();
+      return Boolean(sAfter && sBefore === sAfter);
+    });
+
+    const pool = [...transitions];
+    let guard = 0;
+    while (pool.length > 0 && guard < 100) {
+      guard += 1;
+      const lastStatus =
+        chain.length > 0 ? String(chain[chain.length - 1].item.status_sesudah || '').trim() : '';
+
+      let nextIdx = -1;
+      if (lastStatus) {
+        nextIdx = pool.findIndex(
+          (e) => String(e.item.status_sebelum || '').trim() === lastStatus
+        );
+      }
+      if (nextIdx === -1) {
+        nextIdx = pool.findIndex(
+          (e) => !producedStatuses.has(String(e.item.status_sebelum || '').trim())
+        );
+      }
+      if (nextIdx === -1) nextIdx = 0;
+
+      const [picked] = pool.splice(nextIdx, 1);
+      chain.push(picked);
+
+      // Attach any self-loop side effects (e.g. EMAIL_YAYASAN_TERKIRIM) immediately after the step that entered that status
+      const enteredStatus = String(picked.item.status_sesudah || '').trim();
+      if (enteredStatus) {
+        for (let i = sideEffects.length - 1; i >= 0; i--) {
+          if (String(sideEffects[i].item.status_sebelum || '').trim() === enteredStatus) {
+            const [se] = sideEffects.splice(i, 1);
+            chain.push(se);
+          }
+        }
+      }
+    }
+
+    // Append any unmatched side effects
+    if (sideEffects.length > 0) {
+      sideEffects.sort(
+        (a, b) =>
+          actionTieWeight(a.item.aksi) - actionTieWeight(b.item.aksi) || a.idx - b.idx
+      );
+      chain.push(...sideEffects);
+    }
+
+    return chain.reverse();
+  };
+
+  const sortedTimestamps = Array.from(groups.keys()).sort((a, b) => b - a);
+  const result: T[] = [];
+  for (const ts of sortedTimestamps) {
+    const orderedBucket = orderBucketDesc(groups.get(ts)!);
+    for (const entry of orderedBucket) {
+      result.push(entry.item);
+    }
+  }
+  return result;
 }
 
 export function formatDisplayDateParts(raw: string | undefined | null): {
@@ -303,16 +425,44 @@ export function extractEmailReplies(rawCatatan: string | undefined | null): Pars
   const text = String(rawCatatan || '').trim();
   if (!text) return [];
   const results: ParsedEmailReply[] = [];
-  const regex =
-    /\[([^\]]+)\]\s*Balasan Email\s*[·-]\s*([^:\n]+):\s*\n([\s\S]*?)(?=\n{2,}\[[^\]]+\]|$)/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
+
+  // Supports both:
+  // 1) New format (server.ts): [2026-12-29 23:05:46 · Balasan Email · Pengirim] Isi pesan...
+  // 2) Legacy format:          [2026-12-28 21:59:21] Balasan Email · Pengirim:\nIsi pesan...
+  const headerRegex =
+    /^\[(\d{2,4}[-/]\d{2}[-/]\d{2,4}[^·\]]*\s*·\s*[^\]]+)\][ \t]*|^\[(\d{2,4}[-/]\d{2}[-/]\d{2,4}[^\]]*)\][ \t]*([^\n:]+):[ \t]*/gm;
+  const matches = [...text.matchAll(headerRegex)];
+
+  for (let i = 0; i < matches.length; i++) {
+    const match = matches[i];
+    let timestamp = '';
+    let header = '';
+
+    if (match[1]) {
+      const bracketContent = match[1].trim();
+      const sepIdx = bracketContent.indexOf('·');
+      if (sepIdx === -1) continue;
+      timestamp = bracketContent.slice(0, sepIdx).trim();
+      header = bracketContent.slice(sepIdx + 1).trim();
+    } else {
+      timestamp = (match[2] || '').trim();
+      header = (match[3] || '').trim();
+    }
+
+    const emailMatch = header.match(/^Balasan Email\s*[·-]\s*(.+)$/i);
+    if (!emailMatch) continue;
+
+    const bodyStart = (match.index ?? 0) + match[0].length;
+    const bodyEnd = i + 1 < matches.length ? (matches[i + 1].index ?? text.length) : text.length;
+    const body = text.slice(bodyStart, bodyEnd).trim();
+
     results.push({
-      timestamp: match[1].trim(),
-      sender: match[2].trim(),
-      body: match[3].trim(),
+      timestamp,
+      sender: emailMatch[1].trim(),
+      body,
     });
   }
+
   return results;
 }
 
@@ -328,6 +478,47 @@ export function getGmailThreadUrl(
   if (kode) {
     return `https://mail.google.com/mail/u/0/#search/${encodeURIComponent(kode)}`;
   }
+  return null;
+}
+
+export function getAttachmentDriveUrl(
+  file: Pick<LampiranFile, 'stored_name' | 'nama_file'>,
+  driveLinks?: Array<{ label: string; url: string; file_id: string }>
+): string | null {
+  const stored = String(file.stored_name || '').trim();
+  const driveIdRegex = /^[a-zA-Z0-9_-]{10,}$/;
+  const safeDriveUrlRegex = /^https:\/\/(drive|docs)\.google\.com\//i;
+
+  if (stored.startsWith('drive:')) {
+    const fileId = stored.slice('drive:'.length).trim();
+    if (driveIdRegex.test(fileId)) {
+      return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view`;
+    }
+  }
+
+  if (Array.isArray(driveLinks) && driveLinks.length > 0) {
+    const targetName = String(file.nama_file || '').trim().toLowerCase();
+    const matched = driveLinks.find((link) => {
+      const label = String(link?.label || '').trim().toLowerCase();
+      const fileId = String(link?.file_id || '').trim();
+      if (stored.startsWith('drive:') && fileId && fileId === stored.slice('drive:'.length).trim()) {
+        return true;
+      }
+      return Boolean(targetName && label && label === targetName);
+    });
+
+    if (matched) {
+      const rawUrl = String(matched.url || '').trim();
+      if (safeDriveUrlRegex.test(rawUrl)) {
+        return rawUrl;
+      }
+      const fallbackId = String(matched.file_id || '').trim();
+      if (driveIdRegex.test(fallbackId)) {
+        return `https://drive.google.com/file/d/${encodeURIComponent(fallbackId)}/view`;
+      }
+    }
+  }
+
   return null;
 }
 
@@ -372,26 +563,47 @@ export async function downloadProtectedFile(
   originalName: string,
   token: string
 ): Promise<void> {
-  if (storedName.startsWith('drive:') || isLikelyStaticHost()) {
-    await downloadFileViaGas(storedName, originalName);
-    return;
-  }
+  try {
+    const res = await fetch(`/api/files/${encodeURIComponent(storedName)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const contentType = res.headers.get('content-type') || '';
 
-  const res = await fetch(`/api/files/${encodeURIComponent(storedName)}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!res.ok) {
+    if (res.ok && !contentType.includes('text/html')) {
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = originalName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      return;
+    }
+
+    if (contentType.includes('application/json')) {
+      const errData = (await res.json().catch(() => null)) as { message?: string } | null;
+      if (storedName.startsWith('drive:') && res.status >= 500) {
+        await downloadFileViaGas(storedName, originalName);
+        return;
+      }
+      throw new Error(errData?.message || 'Gagal mengunduh berkas lampiran.');
+    }
+
+    if (storedName.startsWith('drive:') || isLikelyStaticHost()) {
+      await downloadFileViaGas(storedName, originalName);
+      return;
+    }
+
     throw new Error('Gagal mengunduh berkas lampiran.');
+  } catch (err) {
+    if (storedName.startsWith('drive:') && err instanceof TypeError) {
+      await downloadFileViaGas(storedName, originalName);
+      return;
+    }
+    throw err instanceof Error ? err : new Error('Gagal mengunduh berkas lampiran.');
   }
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = originalName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
 }
 
 export function readFileAsBase64(file: File): Promise<{ name: string; base64: string }> {

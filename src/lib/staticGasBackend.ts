@@ -2480,11 +2480,24 @@ export async function staticGasApiRequest<T>(
   }
   if (userMatch && method === 'DELETE') {
     const id = decodeURIComponent(userMatch[1]);
-    if (id === user.user_id) throw new Error('Tidak dapat menghapus akun sendiri.');
+    if (user.role !== 'Super Admin') throw new Error('Hanya Super Admin yang dapat menghapus akun.');
+    const target = db.users.find((u) => u.user_id === id);
+    if (!target) throw new Error('Akun pengguna tidak ditemukan.');
+    if (target.user_id === user.user_id) throw new Error('Tidak dapat menghapus akun sendiri.');
+    const activeSuperAdmins = db.users.filter(
+      (u) => u.role === 'Super Admin' && u.status_aktif === 'AKTIF'
+    );
+    if (
+      target.role === 'Super Admin' &&
+      target.status_aktif === 'AKTIF' &&
+      activeSuperAdmins.length <= 1
+    ) {
+      throw new Error('Minimal harus tersisa satu akun Super Admin aktif.');
+    }
     db.users = db.users.filter((u) => u.user_id !== id);
     saveDb(db);
     await pushToGas(db);
-    return { success: true, message: 'Akun berhasil dihapus.' } as T;
+    return { success: true, message: `User ${target.username} berhasil dihapus.` } as T;
   }
 
   // --- SETTINGS ---

@@ -3,7 +3,6 @@ import {
   Archive,
   ArrowUpRight,
   CheckCircle2,
-  Download,
   ExternalLink,
   FileUp,
   Inbox,
@@ -20,7 +19,6 @@ import {
 } from 'lucide-react';
 import {
   apiRequest,
-  downloadProtectedFile,
   extractEmailReplies,
   formatCurrencyInput,
   formatDisplayDate,
@@ -40,6 +38,7 @@ import type {
   UserPublic,
   UsulanItem,
 } from '../types/sipose';
+import { AttachmentChip } from './AttachmentChip';
 import { Modal } from './Modal';
 import { NoteHistoryPanel } from './NoteHistoryPanel';
 import { PageBanner } from './PageBanner';
@@ -76,6 +75,7 @@ interface InboxTarget {
   catatanYayasan?: string;
   alasanRevisi?: string;
   existingLampiran?: LampiranFile[];
+  existingDriveLinks?: Array<{ label: string; url: string; file_id: string }>;
   defaultTujuan?: 'KEPALA SEKOLAH' | 'KURIKULUM' | 'KESISWAAN';
 }
 
@@ -270,6 +270,7 @@ export function PengajuanTuView({
       alasanRevisi:
         p.catatan_yayasan || p.catatan_kepsek || p.catatan_kurikulum || p.catatan_kesiswaan,
       existingLampiran: p.lampiran || [],
+      existingDriveLinks: p.drive_links || [],
       defaultTujuan: inferredTujuan,
     });
     setNomorPengajuanInput(p.nomor_pengajuan || '');
@@ -1254,15 +1255,14 @@ export function PengajuanTuView({
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {selected.existingLampiran!.map((f) => (
-                    <button
+                    <AttachmentChip
                       key={f.dokumen_id}
-                      type="button"
-                      onClick={() => downloadProtectedFile(f.stored_name, f.nama_file, token)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-50"
-                    >
-                      <Download className="h-3 w-3" />
-                      <span className="truncate max-w-[200px]">{f.nama_file}</span>
-                    </button>
+                      file={f}
+                      driveLinks={selected.existingDriveLinks}
+                      token={token}
+                      onNotify={onNotify}
+                      size="xs"
+                    />
                   ))}
                 </div>
               </div>
@@ -1436,15 +1436,14 @@ export function PengajuanTuView({
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {escalateTarget.lampiran.map((f) => (
-                    <button
+                    <AttachmentChip
                       key={f.dokumen_id}
-                      type="button"
-                      onClick={() => downloadProtectedFile(f.stored_name, f.nama_file, token)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-50"
-                    >
-                      <Download className="h-3 w-3" />
-                      <span className="truncate max-w-[200px]">{f.nama_file}</span>
-                    </button>
+                      file={f}
+                      driveLinks={escalateTarget.drive_links}
+                      token={token}
+                      onNotify={onNotify}
+                      size="xs"
+                    />
                   ))}
                 </div>
               </div>
@@ -1716,15 +1715,14 @@ export function PengajuanTuView({
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {resendTarget.lampiran.map((f) => (
-                    <button
+                    <AttachmentChip
                       key={f.dokumen_id}
-                      type="button"
-                      onClick={() => downloadProtectedFile(f.stored_name, f.nama_file, token)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-50"
-                    >
-                      <Download className="h-3 w-3" />
-                      <span className="truncate max-w-[200px]">{f.nama_file}</span>
-                    </button>
+                      file={f}
+                      driveLinks={resendTarget.drive_links}
+                      token={token}
+                      onNotify={onNotify}
+                      size="xs"
+                    />
                   ))}
                 </div>
               </div>
@@ -1887,15 +1885,14 @@ export function PengajuanTuView({
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {rejectTarget.lampiran.map((f) => (
-                    <button
+                    <AttachmentChip
                       key={f.dokumen_id}
-                      type="button"
-                      onClick={() => downloadProtectedFile(f.stored_name, f.nama_file, token)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-teal-700 hover:bg-teal-50"
-                    >
-                      <Download className="h-3 w-3" />
-                      <span className="truncate max-w-[200px]">{f.nama_file}</span>
-                    </button>
+                      file={f}
+                      driveLinks={rejectTarget.drive_links}
+                      token={token}
+                      onNotify={onNotify}
+                      size="xs"
+                    />
                   ))}
                 </div>
               </div>

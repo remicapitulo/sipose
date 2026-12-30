@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
-import { Award, BookOpenCheck, Check, Clock, Download, Gavel, RotateCcw, X } from 'lucide-react';
-import { apiRequest, downloadProtectedFile, formatDisplayDate, formatRupiah } from '../lib/api';
+import { Award, BookOpenCheck, Check, Clock, Gavel, RotateCcw, X } from 'lucide-react';
+import { apiRequest, formatDisplayDate, formatRupiah } from '../lib/api';
 import type { PengajuanItem } from '../types/sipose';
+import { AttachmentChip } from './AttachmentChip';
 import { Modal } from './Modal';
 import { NoteHistoryPanel } from './NoteHistoryPanel';
 import { PageBanner } from './PageBanner';
@@ -196,15 +197,13 @@ export function ReviewBidangView({
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {selected.lampiran.map((f) => (
-                    <button
+                    <AttachmentChip
                       key={f.dokumen_id}
-                      type="button"
-                      onClick={() => downloadProtectedFile(f.stored_name, f.nama_file, token)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-teal-700 hover:bg-teal-50"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      {f.nama_file}
-                    </button>
+                      file={f}
+                      driveLinks={selected.drive_links}
+                      token={token}
+                      onNotify={onNotify}
+                    />
                   ))}
                 </div>
               </div>

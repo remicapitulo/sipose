@@ -1,7 +1,6 @@
 import { useMemo, useState } from 'react';
-import { ArrowUpDown, Download, ExternalLink, Eye, History, Mail, Search } from 'lucide-react';
+import { ArrowUpDown, ExternalLink, Eye, History, Mail, Search } from 'lucide-react';
 import {
-  downloadProtectedFile,
   formatDisplayDate,
   formatRupiah,
   getGmailThreadUrl,
@@ -10,6 +9,7 @@ import {
   parseValidSiposeDate,
 } from '../lib/api';
 import type { PengajuanItem } from '../types/sipose';
+import { AttachmentChip } from './AttachmentChip';
 import { Modal } from './Modal';
 import { NoteHistoryPanel } from './NoteHistoryPanel';
 import { PageBanner } from './PageBanner';
@@ -88,14 +88,6 @@ export function RiwayatView({ token, pengajuanList, onNotify }: RiwayatViewProps
 
   function openDetail(item: PengajuanItem) {
     setDetail(item);
-  }
-
-  async function handleDownload(storedName: string, namaFile: string) {
-    try {
-      await downloadProtectedFile(storedName, namaFile, token);
-    } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Gagal mengunduh file.');
-    }
   }
 
   return (
@@ -331,15 +323,13 @@ export function RiwayatView({ token, pengajuanList, onNotify }: RiwayatViewProps
               ) : (
                 <div className="flex flex-wrap gap-2">
                   {detail.lampiran.map((f) => (
-                    <button
+                    <AttachmentChip
                       key={f.dokumen_id}
-                      type="button"
-                      onClick={() => handleDownload(f.stored_name, f.nama_file)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-teal-700 hover:bg-teal-50"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      {f.nama_file}
-                    </button>
+                      file={f}
+                      driveLinks={detail.drive_links}
+                      token={token}
+                      onNotify={onNotify}
+                    />
                   ))}
                 </div>
               )}

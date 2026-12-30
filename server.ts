@@ -1881,13 +1881,51 @@ function requireRoles(...roles: UserRole[]) {
 
 const ALLOWED_EXTENSIONS = new Set(['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.png', '.jpg', '.jpeg', '.webp']);
 
-function saveBase64Attachments(
+function extractDriveFolderIdServer(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const folderMatch = s.match(/\/folders\/([a-zA-Z0-9_-]{10,})/);
+  if (folderMatch) return folderMatch[1];
+  const idMatch = s.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+  if (idMatch) return idMatch[1];
+  return s;
+}
+
+function appendDriveLinksFromAttachments(
+  existingLinks: Array<{ label: string; url: string; file_id: string }> | undefined,
+  attachments: LampiranFile[]
+): Array<{ label: string; url: string; file_id: string }> {
+  const result = Array.isArray(existingLinks) ? [...existingLinks] : [];
+  const seenIds = new Set(result.map((d) => d.file_id).filter(Boolean));
+  for (const f of attachments) {
+    if (!f.stored_name || !f.stored_name.startsWith('drive:')) continue;
+    const fileId = f.stored_name.slice(6).trim();
+    if (!fileId || seenIds.has(fileId)) continue;
+    seenIds.add(fileId);
+    result.push({
+      label: f.nama_file || 'Lampiran',
+      url: `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view`,
+      file_id: fileId,
+    });
+  }
+  return result.slice(0, 20);
+}
+
+async function saveBase64Attachments(
+  db: SiposeDatabase,
   filesInput: unknown,
-  uploaderName: string
-): LampiranFile[] {
-  if (!Array.isArray(filesInput)) return [];
-  const results: LampiranFile[] = [];
+  uploaderName: string,
+  unit?: string
+): Promise<LampiranFile[]> {
+  if (!Array.isArray(filesInput) || filesInput.length === 0) return [];
   const maxFiles = Math.min(filesInput.length, 5);
+  const validatedFiles: Array<{
+    name: string;
+    base64: string;
+    ext: string;
+    mimeType: string;
+    buffer: Buffer;
+  }> = [];
 
   for (let i = 0; i < maxFiles; i++) {
     const item = filesInput[i] as { name?: unknown; base64?: unknown };
@@ -1911,19 +1949,89 @@ function saveBase64Attachments(
       throw new Error(`Ukuran file ${rawName} melebihi batas 5 MB.`);
     }
 
-    const storedName = `${crypto.randomUUID()}${ext}`;
+    validatedFiles.push({ name: rawName, base64: item.base64, ext, mimeType, buffer });
+  }
+
+  if (validatedFiles.length === 0) return [];
+
+  const normalizedUnit = String(unit || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9 _-]/g, '')
+    .replace(/\s+/g, ' ');
+
+  // Primary storage: upload directly to Google Drive via GAS Web App so files stay out of TiDB
+  // and remain permanently downloadable across serverless containers.
+  const rawGasUrl = getEffectiveGasUrl(db);
+  if (rawGasUrl) {
+    try {
+      const validatedGasUrl = validateGasUrl(rawGasUrl);
+      const res = await fetch(validatedGasUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          secret: getEnvGasSecret(),
+          action: 'upload_files',
+          payload: {
+            folder_id: extractDriveFolderIdServer(db.settings.drive_root_folder_id || ''),
+            unit: normalizedUnit,
+            uploaded_by: uploaderName,
+            files: validatedFiles.map((f) => ({ name: f.name, base64: f.base64 })),
+          },
+        }),
+        redirect: 'follow',
+        signal: AbortSignal.timeout(25000),
+      });
+      const text = await res.text();
+      let json: { success?: boolean; files?: LampiranFile[]; message?: string };
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new Error(
+          'Endpoint GAS mengembalikan respons non-JSON saat mengunggah file ke Google Drive.'
+        );
+      }
+      if (!json.success || !Array.isArray(json.files)) {
+        throw new Error(
+          json.message || 'Gagal mengunggah berkas ke Google Drive melalui GAS Web App.'
+        );
+      }
+      return json.files;
+    } catch (err) {
+      if (IS_SERVERLESS) {
+        throw new Error(
+          err instanceof Error
+            ? `Upload ke Google Drive gagal: ${err.message}`
+            : 'Upload ke Google Drive gagal melalui GAS Web App.'
+        );
+      }
+      console.warn(
+        '[Drive Upload Fallback to Local]',
+        err instanceof Error ? err.message : err
+      );
+    }
+  } else if (IS_SERVERLESS) {
+    throw new Error(
+      'URL Web App GAS belum dikonfigurasi sehingga berkas tidak dapat diunggah ke Google Drive.'
+    );
+  }
+
+  // Local dev fallback only when running outside serverless and GAS upload isn't available.
+  const results: LampiranFile[] = [];
+  for (const f of validatedFiles) {
+    const storedName = `${crypto.randomUUID()}${f.ext}`;
     const destPath = path.resolve(UPLOADS_DIR, storedName);
     if (!destPath.startsWith(UPLOADS_DIR + path.sep)) {
       throw new Error('Path file tidak valid.');
     }
-    fs.writeFileSync(destPath, buffer);
+    fs.writeFileSync(destPath, f.buffer);
 
     results.push({
       dokumen_id: `DOC-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
-      nama_file: rawName,
+      nama_file: f.name,
       stored_name: storedName,
-      mime_type: mimeType,
-      size_bytes: buffer.length,
+      mime_type: f.mimeType,
+      size_bytes: f.buffer.length,
       uploaded_by: uploaderName,
       uploaded_at: nowFormatted(),
     });
@@ -2526,7 +2634,36 @@ export async function createSiposeApiApp(
       res.status(403).json({ success: false, message: 'Anda tidak berwenang melihat riwayat unit lain.' });
       return;
     }
-    const logs = db.approval_logs.filter((l) => l.pengajuan_id === req.params.id);
+    const toTsMs = (raw: string | undefined): number => {
+      const s = String(raw || '').trim();
+      const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
+      if (iso) {
+        return new Date(
+          Number(iso[1]),
+          Number(iso[2]) - 1,
+          Number(iso[3]),
+          Number(iso[4] || 0),
+          Number(iso[5] || 0),
+          Number(iso[6] || 0)
+        ).getTime();
+      }
+      const dmy = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[\s,]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
+      if (dmy) {
+        return new Date(
+          Number(dmy[3]),
+          Number(dmy[2]) - 1,
+          Number(dmy[1]),
+          Number(dmy[4] || 0),
+          Number(dmy[5] || 0),
+          Number(dmy[6] || 0)
+        ).getTime();
+      }
+      const parsed = Date.parse(s);
+      return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+    };
+    const logs = db.approval_logs
+      .filter((l) => l.pengajuan_id === req.params.id)
+      .sort((a, b) => toTsMs(b.timestamp) - toTsMs(a.timestamp));
     res.json({ success: true, data: logs });
   });
 
@@ -2554,7 +2691,7 @@ export async function createSiposeApiApp(
 
     let uploadedLampiran: LampiranFile[] = [];
     try {
-      uploadedLampiran = saveBase64Attachments(body.files, user.nama);
+      uploadedLampiran = await saveBase64Attachments(db, body.files, user.nama, rapbs.unit);
     } catch (err) {
       res.status(400).json({ success: false, message: err instanceof Error ? err.message : 'Gagal memproses lampiran.' });
       return;
@@ -2651,6 +2788,10 @@ export async function createSiposeApiApp(
             existing.lampiran.push(f);
           }
         }
+        existing.drive_links = appendDriveLinksFromAttachments(
+          existing.drive_links,
+          uploadedLampiran
+        );
       }
 
       adjustRapbsUsage(db, rapbs.rapbs_id, nominalBos, nominalKas);
@@ -2755,6 +2896,7 @@ export async function createSiposeApiApp(
       tanggal_kirim_yayasan: '',
       tanggal_keputusan_yayasan: '',
       lampiran: uploadedLampiran,
+      drive_links: appendDriveLinksFromAttachments([], uploadedLampiran),
     };
 
     db.pengajuan.push(newPengajuan);
@@ -3075,7 +3217,7 @@ export async function createSiposeApiApp(
     let uploadedLampiran: LampiranFile[] = [];
     if (Array.isArray(body.files) && body.files.length > 0) {
       try {
-        uploadedLampiran = saveBase64Attachments(body.files, user.nama);
+        uploadedLampiran = await saveBase64Attachments(db, body.files, user.nama, item.unit);
       } catch (err) {
         res.status(400).json({ success: false, message: err instanceof Error ? err.message : 'Gagal memproses lampiran.' });
         return;
@@ -3125,12 +3267,22 @@ export async function createSiposeApiApp(
           item.lampiran.push(f);
         }
       }
+      item.drive_links = appendDriveLinksFromAttachments(item.drive_links, uploadedLampiran);
     }
 
     if (Array.isArray(body.drive_links)) {
       const normalizedLinks = normalizeDriveLinksInput(body.drive_links);
       if (normalizedLinks.length > 0) {
-        item.drive_links = normalizedLinks;
+        const merged = [...(item.drive_links || [])];
+        const seenIds = new Set(merged.map((d) => d.file_id || d.url));
+        for (const nl of normalizedLinks) {
+          const key = nl.file_id || nl.url;
+          if (!seenIds.has(key)) {
+            seenIds.add(key);
+            merged.push(nl);
+          }
+        }
+        item.drive_links = merged.slice(0, 20);
       }
     }
 
@@ -3289,7 +3441,7 @@ export async function createSiposeApiApp(
     let uploadedLampiran: LampiranFile[] = [];
     if (Array.isArray(body.files) && body.files.length > 0) {
       try {
-        uploadedLampiran = saveBase64Attachments(body.files, user.nama);
+        uploadedLampiran = await saveBase64Attachments(db, body.files, user.nama, item.unit);
       } catch (err) {
         res.status(400).json({ success: false, message: err instanceof Error ? err.message : 'Gagal memproses lampiran.' });
         return;
@@ -3317,10 +3469,22 @@ export async function createSiposeApiApp(
           item.lampiran.push(f);
         }
       }
+      item.drive_links = appendDriveLinksFromAttachments(item.drive_links, uploadedLampiran);
     }
     if (Array.isArray(body.drive_links)) {
       const normalizedLinks = normalizeDriveLinksInput(body.drive_links);
-      if (normalizedLinks.length > 0) item.drive_links = normalizedLinks;
+      if (normalizedLinks.length > 0) {
+        const merged = [...(item.drive_links || [])];
+        const seenIds = new Set(merged.map((d) => d.file_id || d.url));
+        for (const nl of normalizedLinks) {
+          const key = nl.file_id || nl.url;
+          if (!seenIds.has(key)) {
+            seenIds.add(key);
+            merged.push(nl);
+          }
+        }
+        item.drive_links = merged.slice(0, 20);
+      }
     }
 
     item.status_pengajuan = 'Menunggu Review Yayasan';
@@ -4109,6 +4273,55 @@ export async function createSiposeApiApp(
     });
   });
 
+  app.delete('/api/users/:id', requireAuth, requireRoles('Super Admin'), async (req: AuthedRequest, res) => {
+    const actor = req.authUser!;
+    const targetId = String(req.params.id || '').trim();
+    const db = loadDb();
+    const targetIndex = db.users.findIndex((u) => u.user_id === targetId);
+    if (targetIndex === -1) {
+      res.status(404).json({ success: false, message: 'User tidak ditemukan.' });
+      return;
+    }
+
+    const target = db.users[targetIndex];
+    if (target.user_id === actor.user_id) {
+      res.status(400).json({ success: false, message: 'Tidak dapat menghapus akun yang sedang Anda gunakan.' });
+      return;
+    }
+
+    const activeSuperAdmins = db.users.filter(
+      (u) => u.role === 'Super Admin' && u.status_aktif === 'AKTIF'
+    );
+    if (
+      target.role === 'Super Admin' &&
+      target.status_aktif === 'AKTIF' &&
+      activeSuperAdmins.length <= 1
+    ) {
+      res.status(400).json({
+        success: false,
+        message: 'Minimal harus tersisa satu akun Super Admin aktif.',
+      });
+      return;
+    }
+
+    db.users.splice(targetIndex, 1);
+    appendAudit(
+      db,
+      actor,
+      'HAPUS_USER',
+      `Menghapus akun user ${target.username} (${target.role} · ${target.unit})`
+    );
+    saveDb(db);
+    const gasSync = await pushToGasBridge(db);
+    res.json({
+      success: true,
+      autoSynced: gasSync.pushed,
+      message: gasSync.pushed
+        ? `User ${target.username} berhasil dihapus & otomatis tersinkron ke DatabaseSipose.`
+        : `User ${target.username} berhasil dihapus.`,
+    });
+  });
+
   // --- PENGATURAN & GOOGLE SHEETS SYNC ---
   app.get('/api/settings', requireAuth, requireRoles('Super Admin', 'Kepala Sekolah'), (_req, res) => {
     const db = loadDb();
@@ -4656,15 +4869,87 @@ export async function createSiposeApiApp(
     });
   });
 
-  // --- SECURE FILE DOWNLOAD ---
-  app.get('/api/files/:storedName', requireAuth, (req, res) => {
-    const storedName = path.basename(req.params.storedName);
-    const resolved = path.resolve(UPLOADS_DIR, storedName);
-    if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
-      res.status(404).json({ success: false, message: 'Berkas lampiran tidak ditemukan.' });
+  // --- SECURE FILE DOWNLOAD (Google Drive via GAS + safe local fallback) ---
+  app.get('/api/files/:storedName', requireAuth, async (req, res) => {
+    const rawStored = String(req.params.storedName || '').trim();
+    const db = loadDb();
+
+    const serveFromDriveId = async (fileId: string, fallbackName: string): Promise<boolean> => {
+      const cleanId = fileId.trim();
+      if (!/^[a-zA-Z0-9_-]{10,}$/.test(cleanId)) return false;
+      const rawGasUrl = getEffectiveGasUrl(db);
+      if (!rawGasUrl) return false;
+      try {
+        const validated = validateGasUrl(rawGasUrl);
+        const gasRes = await fetch(validated, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            secret: getEnvGasSecret(),
+            action: 'download_file',
+            payload: { file_id: cleanId },
+          }),
+          redirect: 'follow',
+          signal: AbortSignal.timeout(25000),
+        });
+        const text = await gasRes.text();
+        const json = JSON.parse(text) as {
+          success?: boolean;
+          base64?: string;
+          mime_type?: string;
+          name?: string;
+        };
+        if (json.success && json.base64) {
+          const buffer = Buffer.from(json.base64, 'base64');
+          const safeName = path.basename(json.name || fallbackName || 'lampiran').replace(/[^\w.\- ()]/g, '_');
+          res.setHeader('Content-Type', json.mime_type || 'application/octet-stream');
+          res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+          res.send(buffer);
+          return true;
+        }
+      } catch (err) {
+        console.warn('[Drive Download Error]', err instanceof Error ? err.message : err);
+      }
+      return false;
+    };
+
+    if (rawStored.startsWith('drive:')) {
+      const fileId = rawStored.slice(6);
+      const ok = await serveFromDriveId(fileId, 'lampiran');
+      if (ok) return;
+      res.status(404).json({
+        success: false,
+        message: 'Berkas Google Drive tidak dapat diunduh. Pastikan izin akses Google Drive & GAS aktif.',
+      });
       return;
     }
-    res.download(resolved);
+
+    const storedName = path.basename(rawStored);
+    const resolved = path.resolve(UPLOADS_DIR, storedName);
+    if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+      res.download(resolved);
+      return;
+    }
+
+    // Legacy fallback: check if matching attachment has a Drive link recorded
+    for (const p of db.pengajuan) {
+      const meta = (p.lampiran || []).find((f) => f.stored_name === storedName);
+      if (meta && Array.isArray(p.drive_links)) {
+        const linked = p.drive_links.find(
+          (d) => d.file_id && d.label.toLowerCase() === meta.nama_file.toLowerCase()
+        );
+        if (linked?.file_id) {
+          const ok = await serveFromDriveId(linked.file_id, meta.nama_file);
+          if (ok) return;
+        }
+      }
+    }
+
+    res.status(404).json({
+      success: false,
+      message:
+        'Berkas lampiran tidak ditemukan di server (file lama ini diunggah sebelum penyimpanan Google Drive aktif). Silakan unggah ulang berkas melalui Tata Usaha.',
+    });
   });
 
   // --- VITE / STATIC ---

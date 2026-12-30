@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, Clock, MessageSquareText } from 'lucide-react';
-import { apiRequest, formatDisplayDate } from '../lib/api';
+import { apiRequest, formatDisplayDate, sortApprovalLogsDesc } from '../lib/api';
 import type { ApprovalLogItem } from '../types/sipose';
 
 interface NoteHistoryPanelProps {
@@ -122,7 +122,7 @@ export function NoteHistoryPanel({
 
   const chatMessages = useMemo(() => {
     if (logs.length > 0) {
-      return logs.map((l) => ({
+      return sortApprovalLogsDesc(logs).map((l) => ({
         id: l.log_id,
         level: l.level_approval,
         sender: l.approver_nama,
